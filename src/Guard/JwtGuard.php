@@ -22,6 +22,7 @@ use MonkeysLegion\Auth\Exception\TokenExpiredException;
 use MonkeysLegion\Auth\Exception\TokenInvalidException;
 use MonkeysLegion\Auth\Exception\TokenRevokedException;
 use MonkeysLegion\Auth\Service\JwtService;
+use MonkeysLegion\Contracts\ResetInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
 /**
@@ -31,7 +32,7 @@ use Psr\Http\Message\ServerRequestInterface;
  *
  * Uses PHP 8.4: property hooks.
  */
-final class JwtGuard implements GuardInterface
+final class JwtGuard implements GuardInterface, ResetInterface
 {
     private ?AuthenticatableInterface $_user = null;
 
@@ -45,6 +46,11 @@ final class JwtGuard implements GuardInterface
         private readonly UserProviderInterface $users,
         private readonly ?TokenStorageInterface $tokenStorage = null,
     ) {}
+
+    public function reset(): void
+    {
+        $this->_user = null;
+    }
 
     public function name(): string
     {

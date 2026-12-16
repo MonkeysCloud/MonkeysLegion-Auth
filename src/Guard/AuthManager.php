@@ -15,6 +15,7 @@ declare(strict_types=1);
 namespace MonkeysLegion\Auth\Guard;
 
 use MonkeysLegion\Auth\Contract\GuardInterface;
+use MonkeysLegion\Contracts\ResetInterface;
 
 /**
  * Guard registry — manages named guards and provides factory access.
@@ -83,6 +84,19 @@ final class AuthManager
     public function getRegisteredGuards(): array
     {
         return array_keys($this->guards);
+    }
+
+    /** @return list<ResetInterface> */
+    public function getResettableGuards(): array
+    {
+        $guards = [];
+        foreach ($this->guards as $guard) {
+            if (!$guard instanceof ResetInterface) {
+                throw new \LogicException('Sequential workers require resettable authentication guards.');
+            }
+            $guards[] = $guard;
+        }
+        return $guards;
     }
 
     /**

@@ -18,6 +18,7 @@ use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
 use MonkeysLegion\Auth\Contract\StatefulGuardInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
 use MonkeysLegion\Auth\Service\PasswordHasher;
+use MonkeysLegion\Contracts\ResetInterface;
 use MonkeysLegion\Session\Contracts\SessionInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
@@ -32,7 +33,7 @@ use Psr\Http\Message\ServerRequestInterface;
  *
  * Uses PHP 8.4: property hooks.
  */
-final class SessionGuard implements StatefulGuardInterface
+final class SessionGuard implements StatefulGuardInterface, ResetInterface
 {
     private const string SESSION_KEY  = '_ml_auth_id';
     private const string VERSION_KEY  = '_ml_auth_ver';
@@ -52,6 +53,13 @@ final class SessionGuard implements StatefulGuardInterface
         private readonly UserProviderInterface $users,
         private readonly PasswordHasher $hasher = new PasswordHasher(),
     ) {}
+
+    public function reset(): void
+    {
+        $this->_user = null;
+        $this->viaRememberCookie = false;
+        $this->pendingRememberCookie = null;
+    }
 
     // ── GuardInterface ─────────────────────────────────────────
 
