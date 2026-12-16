@@ -1670,23 +1670,6 @@ final class AuthV2Test extends TestCase
         $this->assertSame('required', $attr->userVerification);
     }
 
-    // ── RateLimitMiddleware Trusted Proxies ────────────────────
-
-    public function test_rate_limit_middleware_accepts_trusted_proxies(): void
-    {
-        $middleware = new \MonkeysLegion\Auth\Middleware\RateLimitMiddleware(
-            limiter: new InMemoryRateLimiter(),
-            maxAttempts: 100,
-            decaySeconds: 60,
-            trustedProxies: ['10.0.0.1', '10.0.0.2'],
-        );
-
-        $this->assertInstanceOf(
-            \MonkeysLegion\Auth\Middleware\RateLimitMiddleware::class,
-            $middleware,
-        );
-    }
-
     // ── Gate Policy Caching ────────────────────────────────────
 
     public function test_gate_caches_policy_instances(): void

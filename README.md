@@ -94,6 +94,7 @@ Integrates with [MonkeysLegion-WebAuthn](https://github.com/MonkeysCloud/Monkeys
 use MonkeysLegion\Auth\Guard\WebAuthnGuard;
 use MonkeysLegion\Auth\Event\PasskeyAuthenticated;
 use MonkeysLegion\Auth\Attribute\Passkey;
+use MonkeysLegion\Http\Security\ClientIpResolver;
 
 // 1. Register the guard
 $manager->register('webauthn', new WebAuthnGuard($userProvider));
@@ -109,7 +110,7 @@ $user = $manager->guard('webauthn')->authenticate($request);
 $dispatcher->dispatch(new PasskeyAuthenticated(
     userId: $user->getAuthIdentifier(),
     credentialId: base64_encode($credential->credentialId),
-    ipAddress: $serverParams['REMOTE_ADDR'] ?? null,
+    ipAddress: ClientIpResolver::fromRequest($request),
 ));
 ```
 
@@ -142,6 +143,15 @@ class ArticleController
     }
 }
 ```
+
+### Client IP for rate limiting
+
+Run HTTP `TrustedProxyMiddleware` before Auth's `RateLimitMiddleware` to share a
+canonical `client_ip`. Only trusted middleware should publish this attribute. An
+explicit unknown result (`null`) is not resolved again. Without an upstream
+result, Auth uses the direct peer by default; the existing `trustedProxies`
+option (IP addresses or CIDRs) opts in to `X-Forwarded-For` from those proxies.
+Unknown IPs use the existing `rate:0.0.0.0` bucket. Custom keys are unchanged.
 
 ### Policy Gate
 
