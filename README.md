@@ -192,7 +192,17 @@ $hasher->needsRehash($hash);             // false
 - **Account lockout** — configurable failed attempt limits
 - **Audit trail** — all auth events include correlation IDs
 
+## Shared auth state
+
+The framework defaults to Redis outside `APP_ENV=local` or `testing`. In those two environments the default is process-local memory; set `auth.state.driver = "redis"` to exercise shared state there as well. Setting `memory` in any other environment is rejected. The framework resolves the backend when an auth state service is first used; Redis errors do not fall back to memory.
+
+Use ext-redis and a Redis 6.2+ primary endpoint. Configure `redis.host`, `redis.port`, `redis.password`, `redis.database` and `redis.prefix` through the standard Redis client configuration. Use a stable `auth.state.prefix` (default `auth:`), identical across workers of one deployment and isolated from other deployments. Configure Redis with `noeviction` and durability appropriate for revocation and replay state; loss of acknowledged writes during restart or failover can lose those protections. Do not route reads to replicas. Keep Redis and application clocks synchronized.
+
+The adapters share atomic 2FA challenge consumption, fixed-window counters, token metadata and revocation markers. They do not make the higher-level login failed-attempt sequence or refresh rotation a single atomic operation. User-wide JWT invalidation still depends on the user provider's token version. WebAuthn challenge storage is separate.
+
 ## Testing
+
+Run the Redis adapter integration tests against a disposable Redis instance with `ML_AUTH_TEST_REDIS_PORT` set (host defaults to `127.0.0.1`; override with `ML_AUTH_TEST_REDIS_HOST`). Without an explicit port or ext-redis, the Redis tests are skipped.
 
 ```bash
 composer test

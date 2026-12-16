@@ -70,24 +70,33 @@ final class RateLimitMiddleware implements MiddlewareInterface
 
     private function resolveClientIp(ServerRequestInterface $request): string
     {
-        $serverParams = $request->getServerParams();
-        $remoteAddr   = $serverParams['REMOTE_ADDR'] ?? '0.0.0.0';
+        $clientIp = $request->getAttribute('client_ip');
+        if (is_string($clientIp) && filter_var($clientIp, FILTER_VALIDATE_IP) !== false) {
+            return $clientIp;
+        }
 
-        // Trust X-Forwarded-For only when the direct client is a configured trusted proxy.
-        // This prevents arbitrary IP spoofing by untrusted clients.
-        if ($this->trustedProxies !== [] && in_array($remoteAddr, $this->trustedProxies, true)) {
-            $forwarded = $request->getHeaderLine('X-Forwarded-For');
-            if ($forwarded !== '') {
-                // Left-most entry is the original client; skip any trusted proxy IPs.
-                $ips = array_map('trim', explode(',', $forwarded));
-                foreach ($ips as $ip) {
-                    if (!in_array($ip, $this->trustedProxies, true)) {
-                        return $ip;
-                    }
-                }
+        $remote = $request->getServerParams()['REMOTE_ADDR'] ?? null;
+        if (!is_string($remote) || filter_var($remote, FILTER_VALIDATE_IP) === false) {
+            return '0.0.0.0';
+        }
+
+        $forwarded = $request->getHeaderLine('X-Forwarded-For');
+        if ($forwarded === '' || !in_array($remote, $this->trustedProxies, true)) {
+            return $remote;
+        }
+
+        $clientIp = $remote;
+        foreach (array_reverse(explode(',', $forwarded)) as $hop) {
+            $hop = trim($hop);
+            if (filter_var($hop, FILTER_VALIDATE_IP) === false) {
+                break;
+            }
+            $clientIp = $hop;
+            if (!in_array($hop, $this->trustedProxies, true)) {
+                break;
             }
         }
 
-        return $remoteAddr;
+        return $clientIp;
     }
 }

@@ -498,8 +498,10 @@ final class AuthV2Test extends TestCase
     {
         $jwt    = new JwtService($this->jwtSecret);
         $token  = $jwt->issueAccessToken(['sub' => 42, 'ver' => 1]);
-        $claims = $jwt->decode($token);
+        $claims = $jwt->decodeAs($token, JwtService::TYPE_ACCESS);
 
+        $this->assertSame(JwtService::TYPE_ACCESS, $claims['type']);
+        $this->assertSame('monkeyslegion:access', $claims['aud']);
         $this->assertSame(42, $claims['sub']);
         $this->assertSame(1, $claims['ver']);
         $this->assertArrayHasKey('jti', $claims);
@@ -596,7 +598,7 @@ final class AuthV2Test extends TestCase
         $token  = $jwt->issueAccessToken(['sub' => 1]);
         $claims = $jwt->decode($token);
         $this->assertSame('ml-auth', $claims['iss']);
-        $this->assertSame('ml-api', $claims['aud']);
+        $this->assertSame('ml-api:access', $claims['aud']);
     }
 
     // ── Guard: JwtGuard ─────────────────────────────────────

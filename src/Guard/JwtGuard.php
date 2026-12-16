@@ -61,21 +61,15 @@ final class JwtGuard implements GuardInterface
         }
 
         try {
-            $claims = $this->jwt->decode($token);
+            $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
 
             // Check blacklist
-            $tokenId = $claims['jti'] ?? null;
-            if ($tokenId !== null && $this->tokenStorage?->isBlacklisted($tokenId)) {
+            if ($this->tokenStorage?->isBlacklisted($claims['jti'])) {
                 return null;
             }
 
             // Resolve user
-            $userId = $claims['sub'] ?? null;
-            if ($userId === null) {
-                return null;
-            }
-
-            $user = $this->users->findById($userId);
+            $user = $this->users->findById($claims['sub']);
             if ($user === null) {
                 return null;
             }
@@ -101,8 +95,8 @@ final class JwtGuard implements GuardInterface
         }
 
         try {
-            $this->jwt->decode($token);
-            return true;
+            $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
+            return !$this->tokenStorage?->isBlacklisted($claims['jti']);
         } catch (\Throwable) {
             return false;
         }
