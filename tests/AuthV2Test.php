@@ -36,6 +36,7 @@ use MonkeysLegion\Auth\Policy\Gate;
 use MonkeysLegion\Auth\RBAC\InMemoryRoleRepository;
 use MonkeysLegion\Auth\RBAC\RbacService;
 use MonkeysLegion\Auth\RateLimit\InMemoryRateLimiter;
+use MonkeysLegion\Auth\Security\ApiKey;
 use MonkeysLegion\Auth\Service\AuthService;
 use MonkeysLegion\Auth\Service\JwtService;
 use MonkeysLegion\Auth\Service\PasswordHasher;
@@ -670,15 +671,18 @@ final class AuthV2Test extends TestCase
         $users = new InMemoryUserProvider();
         $user  = new FakeUser(1, 'a@b.com', 'hash');
         $users->addUser($user);
-        $users->addApiKey(1, 'secret-key-123');
+        $key = ApiKey::generate();
+        $users->addApiKey(1, $key);
 
         $guard   = new ApiKeyGuard($users);
-        $request = FakeRequest::withApiKey('secret-key-123');
+        $request = FakeRequest::withApiKey($key);
 
         $result = $guard->authenticate($request);
         $this->assertNotNull($result);
         $this->assertSame(1, $result->getAuthIdentifier());
         $this->assertSame('api-key', $guard->name());
+        $this->assertNull($guard->authenticate(FakeRequest::withApiKey(hash('sha256', $key))));
+        $this->assertTrue($guard->guest());
     }
 
     public function test_api_key_guard_rejects_invalid(): void
@@ -695,10 +699,11 @@ final class AuthV2Test extends TestCase
         $users = new InMemoryUserProvider();
         $user  = new FakeUser(1, 'a@b.com', 'hash');
         $users->addUser($user);
-        $users->addApiKey(1, 'key-1');
+        $key = ApiKey::generate();
+        $users->addApiKey(1, $key);
 
         $guard = new ApiKeyGuard($users);
-        $this->assertTrue($guard->validate(['api_key' => 'key-1']));
+        $this->assertTrue($guard->validate(['api_key' => $key]));
         $this->assertFalse($guard->validate(['api_key' => 'bad']));
     }
 
@@ -710,14 +715,15 @@ final class AuthV2Test extends TestCase
         $users = new InMemoryUserProvider();
         $user  = new FakeUser(1, 'a@b.com', 'hash');
         $users->addUser($user);
-        $users->addApiKey(1, 'my-key');
+        $key = ApiKey::generate();
+        $users->addApiKey(1, $key);
 
         $jwtGuard = new JwtGuard($jwt, $users);
         $apiGuard = new ApiKeyGuard($users);
         $composite = new CompositeGuard([$jwtGuard, $apiGuard]);
 
         // API key request — JWT fails, API key succeeds
-        $request = FakeRequest::withApiKey('my-key');
+        $request = FakeRequest::withApiKey($key);
         $result  = $composite->authenticate($request);
 
         $this->assertNotNull($result);
@@ -1339,9 +1345,11 @@ final class AuthV2Test extends TestCase
         $provider = new InMemoryUserProvider();
         $user     = new FakeUser(1, 'a@b.com', 'hash');
         $provider->addUser($user);
-        $provider->addApiKey(1, 'key-123');
+        $key = ApiKey::generate();
+        $provider->addApiKey(1, $key);
 
-        $this->assertSame($user, $provider->findByApiKey('key-123'));
+        $this->assertSame($user, $provider->findByApiKey(hash('sha256', $key)));
+        $this->assertNull($provider->findByApiKey($key));
         $this->assertNull($provider->findByApiKey('wrong'));
     }
 
@@ -1351,8 +1359,10 @@ final class AuthV2Test extends TestCase
         $user     = new FakeUser(1, 'a@b.com', 'hash');
         $provider->addUser($user);
 
-        $user->setRememberToken('rem-token');
-        $this->assertSame($user, $provider->findByRememberToken(1, 'rem-token'));
+        $digest = hash('sha256', 'rem-token');
+        $provider->updateRememberToken(1, $digest);
+        $this->assertSame($user, $provider->findByRememberToken(1, $digest));
+        $this->assertNull($provider->findByRememberToken(1, 'rem-token'));
         $this->assertNull($provider->findByRememberToken(1, 'wrong'));
     }
 
@@ -1464,6 +1474,33 @@ final class AuthV2Test extends TestCase
         $users   = new InMemoryUserProvider();
         $guard   = new SessionGuard($session, $users);
         $this->assertFalse($guard->viaRemember());
+    }
+
+    public function test_remember_credential_is_not_stored_in_the_session_and_logout_revokes_it(): void
+    {
+        $session = new InMemorySession();
+        $users = new InMemoryUserProvider();
+        $user = new FakeUser(1, 'a@b.com', 'hash');
+        $users->addUser($user);
+        $guard = new SessionGuard($session, $users);
+        $guard->login($user, remember: true);
+
+        $value = $guard->pullRememberCookieValue();
+        self::assertNotNull($value);
+        self::assertNull($guard->pullRememberCookieValue());
+        self::assertFalse($session->has('_ml_remember'));
+        [$id, $token] = explode('|', $value, 2);
+        self::assertSame(hash('sha256', $token), $user->getRememberToken());
+
+        $digestCookie = (new FakeRequest())->withCookieParams(['_ml_remember' => $id . '|' . hash('sha256', $token)]);
+        self::assertNull((new SessionGuard(new InMemorySession(), $users))->authenticate($digestCookie));
+
+        $cookie = (new FakeRequest())->withCookieParams(['_ml_remember' => $value]);
+        $freshGuard = new SessionGuard(new InMemorySession(), $users);
+        self::assertSame($user, $freshGuard->authenticate($cookie));
+        self::assertTrue($freshGuard->viaRemember());
+        $freshGuard->logout();
+        self::assertNull($freshGuard->authenticate($cookie));
     }
 
     public function test_session_guard_property_hook(): void
@@ -1585,7 +1622,6 @@ final class AuthV2Test extends TestCase
         $users = new InMemoryUserProvider();
         $user  = new FakeUser(42, 'pass@example.com', password_hash('password', PASSWORD_BCRYPT));
         $users->addUser($user);
-        $users->addApiKey(42, 'ak-test');
 
         $composite = new CompositeGuard([
             new \MonkeysLegion\Auth\Guard\WebAuthnGuard($users),

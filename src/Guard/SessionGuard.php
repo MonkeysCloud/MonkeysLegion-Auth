@@ -17,6 +17,7 @@ namespace MonkeysLegion\Auth\Guard;
 use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
 use MonkeysLegion\Auth\Contract\StatefulGuardInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
+use MonkeysLegion\Auth\Service\PasswordHasher;
 use MonkeysLegion\Session\Contracts\SessionInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
@@ -39,6 +40,7 @@ final class SessionGuard implements StatefulGuardInterface
 
     private ?AuthenticatableInterface $_user = null;
     private bool $viaRememberCookie = false;
+    private ?string $pendingRememberCookie = null;
 
     /** Currently authenticated user. */
     public ?AuthenticatableInterface $currentUser {
@@ -48,6 +50,7 @@ final class SessionGuard implements StatefulGuardInterface
     public function __construct(
         private readonly SessionInterface $session,
         private readonly UserProviderInterface $users,
+        private readonly PasswordHasher $hasher = new PasswordHasher(),
     ) {}
 
     // ── GuardInterface ─────────────────────────────────────────
@@ -81,8 +84,8 @@ final class SessionGuard implements StatefulGuardInterface
                 }
 
                 // Version mismatch — session invalidated globally
-                $this->session->remove(self::SESSION_KEY);
-                $this->session->remove(self::VERSION_KEY);
+                $this->session->forget(self::SESSION_KEY);
+                $this->session->forget(self::VERSION_KEY);
             }
         }
 
@@ -92,7 +95,10 @@ final class SessionGuard implements StatefulGuardInterface
 
         if (is_string($rememberValue) && str_contains($rememberValue, '|')) {
             [$userId, $rememberToken] = explode('|', $rememberValue, 2);
-            $user = $this->users->findByRememberToken($userId, $rememberToken);
+            if ($userId === '' || preg_match('/\A[a-f0-9]{64}\z/', $rememberToken) !== 1) {
+                return null;
+            }
+            $user = $this->users->findByRememberToken($userId, hash('sha256', $rememberToken));
             if ($user !== null) {
                 $this->login($user, false);
                 $this->viaRememberCookie = true;
@@ -113,11 +119,7 @@ final class SessionGuard implements StatefulGuardInterface
         }
 
         $user = $this->users->findByEmail($email);
-        if ($user === null) {
-            return false;
-        }
-
-        return password_verify($password, $user->getAuthPassword());
+        return $this->hasher->verifyLoginPassword($password, $user?->getAuthPassword());
     }
 
     public function user(): ?AuthenticatableInterface
@@ -150,6 +152,15 @@ final class SessionGuard implements StatefulGuardInterface
      */
     public function login(AuthenticatableInterface $user, bool $remember = false): void
     {
+        // The raw credential is handed to the cookie writer in memory only.
+        $this->pendingRememberCookie = null;
+        $this->viaRememberCookie = false;
+        $this->session->forget(self::REMEMBER_KEY);
+        $token = $remember ? bin2hex(random_bytes(32)) : null;
+        if ($token !== null) {
+            $this->users->updateRememberToken($user->getAuthIdentifier(), hash('sha256', $token));
+        }
+
         // Regenerate session to prevent fixation
         $this->session->regenerate(true);
 
@@ -157,17 +168,17 @@ final class SessionGuard implements StatefulGuardInterface
         $this->session->set(self::VERSION_KEY, $user->getTokenVersion());
         $this->_user = $user;
 
-        // Generate and persist remember-me token
-        if ($remember) {
-            $token = bin2hex(random_bytes(32));
-            $this->users->updateRememberToken(
-                $user->getAuthIdentifier(),
-                $token,
-            );
-            // The remember cookie value is set by the caller (middleware/controller)
-            // via: setcookie(self::REMEMBER_KEY, "{$userId}|{$token}", ...)
-            $this->session->set(self::REMEMBER_KEY, $user->getAuthIdentifier() . '|' . $token);
+        if ($token !== null) {
+            $this->pendingRememberCookie = $user->getAuthIdentifier() . '|' . $token;
         }
+    }
+
+    /** Read once after login to set the `_ml_remember` cookie on the response. */
+    public function pullRememberCookieValue(): ?string
+    {
+        $value = $this->pendingRememberCookie;
+        $this->pendingRememberCookie = null;
+        return $value;
     }
 
     /**
@@ -197,12 +208,13 @@ final class SessionGuard implements StatefulGuardInterface
             );
         }
 
-        $this->session->remove(self::SESSION_KEY);
-        $this->session->remove(self::VERSION_KEY);
-        $this->session->remove(self::REMEMBER_KEY);
+        $this->session->forget(self::SESSION_KEY);
+        $this->session->forget(self::VERSION_KEY);
+        $this->session->forget(self::REMEMBER_KEY);
         $this->session->regenerate(true);
 
         $this->_user = null;
+        $this->pendingRememberCookie = null;
         $this->viaRememberCookie = false;
     }
 

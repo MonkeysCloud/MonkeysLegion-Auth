@@ -14,7 +14,7 @@ declare(strict_types=1);
 
 namespace MonkeysLegion\Auth\TwoFactor;
 
-use MonkeysLegion\Auth\Contract\TwoFactorProviderInterface;
+use MonkeysLegion\Auth\Contract\TimeStepTwoFactorProviderInterface;
 
 /**
  * TOTP (Time-based One-Time Password) provider.
@@ -22,7 +22,7 @@ use MonkeysLegion\Auth\Contract\TwoFactorProviderInterface;
  * SECURITY: Uses HMAC-SHA1 per RFC 6238. Allows ±1 time window.
  * Secrets use CSPRNG via random_bytes().
  */
-final class TotpProvider implements TwoFactorProviderInterface
+final class TotpProvider implements TimeStepTwoFactorProviderInterface
 {
     private const int PERIOD = 30;
     private const int DIGITS = 6;
@@ -56,22 +56,26 @@ final class TotpProvider implements TwoFactorProviderInterface
 
     public function verify(string $secret, string $code): bool
     {
+        return $this->matchingStep($secret, $code) !== null;
+    }
+
+    public function matchingStep(string $secret, string $code): ?int
+    {
         $code = preg_replace('/\s+/', '', $code) ?? $code;
 
         if (strlen($code) !== self::DIGITS) {
-            return false;
+            return null;
         }
 
-        $timestamp = (int) floor(time() / self::PERIOD);
-
-        for ($i = -self::WINDOW; $i <= self::WINDOW; $i++) {
-            $expected = $this->generateCode($secret, $timestamp + $i);
-            if (hash_equals($expected, $code)) {
-                return true;
+        $step = intdiv(time(), self::PERIOD);
+        // Prefer the newest match in the unlikely event of a code collision.
+        for ($i = self::WINDOW; $i >= -self::WINDOW; $i--) {
+            if (hash_equals($this->generateCode($secret, $step + $i), $code)) {
+                return $step + $i;
             }
         }
 
-        return false;
+        return null;
     }
 
     public function getProvisioningUri(string $secret, string $email, string $issuer): string

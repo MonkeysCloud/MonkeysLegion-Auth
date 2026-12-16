@@ -16,6 +16,7 @@ namespace MonkeysLegion\Auth\Storage;
 
 use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
+use MonkeysLegion\Auth\Security\ApiKey;
 
 /**
  * In-memory user provider — for testing.
@@ -28,7 +29,7 @@ final class InMemoryUserProvider implements UserProviderInterface
     /** @var array<string, int|string> Email → user ID */
     private array $emailIndex = [];
 
-    /** @var array<string, int|string> API key → user ID */
+    /** @var array<string, int|string> API key digest → user ID */
     private array $apiKeyIndex = [];
 
     public function addUser(AuthenticatableInterface $user): void
@@ -45,7 +46,8 @@ final class InMemoryUserProvider implements UserProviderInterface
 
     public function addApiKey(int|string $userId, string $key): void
     {
-        $this->apiKeyIndex[$key] = $userId;
+        $digest = ApiKey::digest($key) ?? throw new \InvalidArgumentException('Invalid API key format.');
+        $this->apiKeyIndex[$digest] = $userId;
     }
 
     public function findById(int|string $id): ?AuthenticatableInterface
@@ -62,7 +64,8 @@ final class InMemoryUserProvider implements UserProviderInterface
     public function findByRememberToken(int|string $id, string $token): ?AuthenticatableInterface
     {
         $user = $this->users[$id] ?? null;
-        if ($user !== null && $user->getRememberToken() === $token) {
+        $stored = $user?->getRememberToken();
+        if ($stored !== null && hash_equals($stored, $token)) {
             return $user;
         }
         return null;

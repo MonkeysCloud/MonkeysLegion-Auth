@@ -17,12 +17,13 @@ namespace MonkeysLegion\Auth\Guard;
 use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
 use MonkeysLegion\Auth\Contract\GuardInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
+use MonkeysLegion\Auth\Security\ApiKey;
 use Psr\Http\Message\ServerRequestInterface;
 
 /**
  * API key guard — validates X-API-Key header or query parameter.
  *
- * SECURITY: Keys are compared using hash_equals to prevent timing attacks.
+ * Only the SHA-256 digest is passed to the user provider.
  */
 final class ApiKeyGuard implements GuardInterface
 {
@@ -41,17 +42,11 @@ final class ApiKeyGuard implements GuardInterface
 
     public function authenticate(ServerRequestInterface $request): ?AuthenticatableInterface
     {
+        $this->_user = null;
         $key = $this->extractApiKey($request);
-        if ($key === null) {
-            return null;
-        }
+        $digest = $key !== null ? ApiKey::digest($key) : null;
 
-        $user = $this->users->findByApiKey($key);
-        if ($user !== null) {
-            $this->_user = $user;
-        }
-
-        return $user;
+        return $this->_user = $digest !== null ? $this->users->findByApiKey($digest) : null;
     }
 
     public function validate(array $credentials): bool
@@ -61,7 +56,8 @@ final class ApiKeyGuard implements GuardInterface
             return false;
         }
 
-        return $this->users->findByApiKey($key) !== null;
+        $digest = ApiKey::digest($key);
+        return $digest !== null && $this->users->findByApiKey($digest) !== null;
     }
 
     public function user(): ?AuthenticatableInterface

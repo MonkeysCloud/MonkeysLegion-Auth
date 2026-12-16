@@ -62,6 +62,22 @@ final class RedisAuthStateTest extends TestCase
         self::assertTrue($isolated->consume('challenge', $now + 30));
     }
 
+    public function testTotpStepIsSharedAndMonotonic(): void
+    {
+        $first = new RedisChallengeReplayStore($this->state);
+        $second = new RedisChallengeReplayStore($this->other);
+
+        try {
+            self::assertTrue($first->advanceTotpStep(1, 100));
+            self::assertFalse($second->advanceTotpStep('1', 100));
+            self::assertFalse($second->advanceTotpStep(1, 99));
+            self::assertTrue($second->advanceTotpStep(1, 101));
+            self::assertTrue($first->advanceTotpStep(2, 99));
+        } finally {
+            $this->first->del($this->state->key('2fa-totp-step', '1'), $this->state->key('2fa-totp-step', '2'));
+        }
+    }
+
     public function testSecondAuthServiceCannotCompleteAnAlreadyConsumedChallenge(): void
     {
         $jwt = new JwtService('test-secret-key-at-least-32-chars!!');
@@ -82,6 +98,7 @@ final class RedisAuthStateTest extends TestCase
             new PasswordHasher(),
             $jwt,
             tokenStorage: new RedisTokenStorage($state),
+            rateLimiter: new RedisRateLimiter($state),
             twoFactor: $factor,
             challengeReplayStore: new RedisChallengeReplayStore($state),
         );

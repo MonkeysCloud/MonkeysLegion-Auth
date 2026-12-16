@@ -5,8 +5,9 @@ declare(strict_types=1);
 namespace MonkeysLegion\Auth\Storage;
 
 use MonkeysLegion\Auth\Contract\ChallengeReplayStoreInterface;
+use MonkeysLegion\Auth\Contract\TotpReplayStoreInterface;
 
-final readonly class RedisChallengeReplayStore implements ChallengeReplayStoreInterface
+final readonly class RedisChallengeReplayStore implements ChallengeReplayStoreInterface, TotpReplayStoreInterface
 {
     public function __construct(private RedisAuthState $state) {}
 
@@ -22,5 +23,18 @@ final readonly class RedisChallengeReplayStore implements ChallengeReplayStoreIn
             end
             return 0
             LUA, [$this->state->key('2fa-replay', $challengeId)], [$expiresAt]) === 1;
+    }
+
+    public function advanceTotpStep(int|string $userId, int $step): bool
+    {
+        // Keep the high-water mark even after the acceptance window closes.
+        return $this->state->integer(<<<'LUA'
+            local last = redis.call('GET', KEYS[1])
+            if last and tonumber(ARGV[1]) <= tonumber(last) then
+                return 0
+            end
+            redis.call('SET', KEYS[1], ARGV[1])
+            return 1
+            LUA, [$this->state->key('2fa-totp-step', (string) $userId)], [$step]) === 1;
     }
 }
