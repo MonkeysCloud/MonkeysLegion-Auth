@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace MonkeysLegion\Auth\Security;
 
+use Closure;
 use Psr\SimpleCache\CacheInterface;
 
 /**
@@ -32,12 +33,14 @@ final class PwnedPasswordChecker
      * @param bool                $enabled   If false, always returns false (not pwned).
      * @param int                 $threshold Minimum breach count to consider "pwned".
      * @param int                 $cacheTtl  Cache TTL in seconds (default 24h).
+     * @param (Closure(string): ?string)|null $rangeFetcher Optional range transport.
      */
     public function __construct(
         private readonly ?CacheInterface $cache = null,
         private readonly bool $enabled = true,
         private readonly int $threshold = 1,
         private readonly int $cacheTtl = 86400,
+        private readonly ?Closure $rangeFetcher = null,
     ) {}
 
     /**
@@ -70,7 +73,9 @@ final class PwnedPasswordChecker
 
         // Fetch from API on cache miss.
         if ($ranges === null) {
-            $ranges = $this->fetchRange($prefix);
+            $ranges = $this->rangeFetcher === null
+                ? $this->fetchRange($prefix)
+                : ($this->rangeFetcher)($prefix);
             if ($ranges === null) {
                 // API failure — fail open (do not block users on infra issues).
                 return false;

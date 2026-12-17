@@ -14,7 +14,9 @@ declare(strict_types=1);
 
 namespace MonkeysLegion\Auth\Storage;
 
+use MonkeysLegion\Auth\Contract\ChallengeReplayStoreInterface;
 use MonkeysLegion\Auth\Contract\TokenStorageInterface;
+use MonkeysLegion\Auth\Contract\TotpReplayStoreInterface;
 
 /**
  * In-memory token storage — for testing only.
@@ -25,7 +27,7 @@ use MonkeysLegion\Auth\Contract\TokenStorageInterface;
  *
  * @internal Use only in unit/integration tests.
  */
-final class InMemoryTokenStorage implements TokenStorageInterface
+final class InMemoryTokenStorage implements TokenStorageInterface, ChallengeReplayStoreInterface, TotpReplayStoreInterface
 {
     /** @var array<string, array{data: array<string, mixed>, expires_at: int}> */
     private array $tokens = [];
@@ -71,6 +73,34 @@ final class InMemoryTokenStorage implements TokenStorageInterface
             return false;
         }
 
+        return true;
+    }
+
+    /** @var array<string, int> */
+    private array $consumedChallenges = [];
+
+    public function consume(string $challengeId, int $expiresAt): bool
+    {
+        $now = time();
+        $this->consumedChallenges = array_filter($this->consumedChallenges, static fn(int $expiry): bool => $expiry > $now);
+        if ($expiresAt <= $now || isset($this->consumedChallenges[$challengeId])) {
+            return false;
+        }
+
+        $this->consumedChallenges[$challengeId] = $expiresAt;
+        return true;
+    }
+
+    /** @var array<int|string, int> */
+    private array $lastTotpSteps = [];
+
+    public function advanceTotpStep(int|string $userId, int $step): bool
+    {
+        if (isset($this->lastTotpSteps[$userId]) && $step <= $this->lastTotpSteps[$userId]) {
+            return false;
+        }
+
+        $this->lastTotpSteps[$userId] = $step;
         return true;
     }
 

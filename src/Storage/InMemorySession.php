@@ -40,6 +40,11 @@ final class InMemorySession implements SessionInterface
         $this->_id = bin2hex(random_bytes(16));
     }
 
+    public function getName(): string
+    {
+        return 'ml_session';
+    }
+
     public function start(): bool
     {
         $this->_isStarted = true;
@@ -87,6 +92,11 @@ final class InMemorySession implements SessionInterface
         unset($this->data[$key]);
     }
 
+    public function forget(string $key): void
+    {
+        $this->remove($key);
+    }
+
     public function pull(string $key, mixed $default = null): mixed
     {
         $value = $this->get($key, $default);
@@ -95,6 +105,10 @@ final class InMemorySession implements SessionInterface
     }
 
     public function flash(string $key, mixed $value): void {}
+    public function getFlash(string $key, mixed $default = null): mixed { return $default; }
+    public function setIpAddress(?string $ip): void {}
+    public function setUserAgent(?string $ua): void {}
+    public function setUserId(string|int|null $id): void {}
     public function reflash(): void {}
     public function keep(string ...$keys): void {}
     public function now(string $key, mixed $value): void {}

@@ -15,6 +15,8 @@ namespace MonkeysLegion\Auth\Audit;
  */
 final readonly class AuditEntry
 {
+    public float $timestamp;
+
     /**
      * @param string      $event         Event type (login_succeeded, login_failed, etc.).
      * @param int|string|null $userId    Acting user ID (null for failed login attempts).
@@ -31,11 +33,9 @@ final readonly class AuditEntry
         public ?string $userAgent,
         public string $correlationId,
         public array $context = [],
-        public float $timestamp = 0.0,
+        float $timestamp = 0.0,
     ) {
-        if ($this->timestamp === 0.0) {
-            $this->timestamp = microtime(true);
-        }
+        $this->timestamp = $timestamp === 0.0 ? microtime(true) : $timestamp;
     }
 
     /**

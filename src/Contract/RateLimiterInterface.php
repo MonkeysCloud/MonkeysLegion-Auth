@@ -20,7 +20,8 @@ namespace MonkeysLegion\Auth\Contract;
 interface RateLimiterInterface
 {
     /**
-     * Record an attempt and check if the limit is exceeded.
+     * Atomically reserve an attempt if under the limit. Production auth
+     * workers must share the same counters.
      *
      * @return bool True if the attempt is allowed, false if rate limited.
      */

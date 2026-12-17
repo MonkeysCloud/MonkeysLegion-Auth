@@ -16,6 +16,8 @@ namespace MonkeysLegion\Auth\Middleware;
 
 use MonkeysLegion\Auth\Contract\RateLimiterInterface;
 use MonkeysLegion\Auth\Exception\RateLimitExceededException;
+use MonkeysLegion\Http\Security\ClientIpResolver;
+use MonkeysLegion\Http\Security\TrustedHeader;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\MiddlewareInterface;
@@ -29,17 +31,23 @@ use Psr\Http\Server\RequestHandlerInterface;
  */
 final class RateLimitMiddleware implements MiddlewareInterface
 {
+    private readonly ?ClientIpResolver $proxyResolver;
+
     /**
-     * @param list<string> $trustedProxies IP addresses of trusted reverse proxies.
-     *                                     X-Forwarded-For is only honoured when the
-     *                                     direct client (REMOTE_ADDR) is in this list.
+     * @param list<string> $trustedProxies Trusted proxy IPs or CIDRs. A non-empty list
+     *                                     opts in to X-Forwarded-For when no upstream
+     *                                     middleware has published a client IP result.
      */
     public function __construct(
         private readonly RateLimiterInterface $limiter,
         private readonly int $maxAttempts = 60,
         private readonly int $decaySeconds = 60,
-        private readonly array $trustedProxies = [],
-    ) {}
+        array $trustedProxies = [],
+    ) {
+        $this->proxyResolver = $trustedProxies === []
+            ? null
+            : new ClientIpResolver($trustedProxies, TrustedHeader::XForwardedFor);
+    }
 
     public function process(
         ServerRequestInterface $request,
@@ -51,7 +59,7 @@ final class RateLimitMiddleware implements MiddlewareInterface
 
         $key = is_string($customKey) && $customKey !== ''
             ? $customKey
-            : 'rate:' . $this->resolveClientIp($request);
+            : 'rate:' . ($this->resolveClientIp($request) ?? '0.0.0.0');
 
         if (!$this->limiter->attempt($key, $maxAttempts, $decaySeconds)) {
             $retryAfter = $this->limiter->availableIn($key);
@@ -68,26 +76,13 @@ final class RateLimitMiddleware implements MiddlewareInterface
             ->withHeader('X-RateLimit-Remaining', (string) $remaining);
     }
 
-    private function resolveClientIp(ServerRequestInterface $request): string
+    private function resolveClientIp(ServerRequestInterface $request): ?string
     {
-        $serverParams = $request->getServerParams();
-        $remoteAddr   = $serverParams['REMOTE_ADDR'] ?? '0.0.0.0';
-
-        // Trust X-Forwarded-For only when the direct client is a configured trusted proxy.
-        // This prevents arbitrary IP spoofing by untrusted clients.
-        if ($this->trustedProxies !== [] && in_array($remoteAddr, $this->trustedProxies, true)) {
-            $forwarded = $request->getHeaderLine('X-Forwarded-For');
-            if ($forwarded !== '') {
-                // Left-most entry is the original client; skip any trusted proxy IPs.
-                $ips = array_map('trim', explode(',', $forwarded));
-                foreach ($ips as $ip) {
-                    if (!in_array($ip, $this->trustedProxies, true)) {
-                        return $ip;
-                    }
-                }
-            }
+        // An explicit null is also an upstream result; do not retry local proxy resolution.
+        if ($this->proxyResolver !== null && !array_key_exists(ClientIpResolver::ATTRIBUTE, $request->getAttributes())) {
+            return $this->proxyResolver->resolve($request);
         }
 
-        return $remoteAddr;
+        return ClientIpResolver::fromRequest($request);
     }
 }

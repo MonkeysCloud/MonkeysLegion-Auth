@@ -94,6 +94,7 @@ Integrates with [MonkeysLegion-WebAuthn](https://github.com/MonkeysCloud/Monkeys
 use MonkeysLegion\Auth\Guard\WebAuthnGuard;
 use MonkeysLegion\Auth\Event\PasskeyAuthenticated;
 use MonkeysLegion\Auth\Attribute\Passkey;
+use MonkeysLegion\Http\Security\ClientIpResolver;
 
 // 1. Register the guard
 $manager->register('webauthn', new WebAuthnGuard($userProvider));
@@ -109,7 +110,7 @@ $user = $manager->guard('webauthn')->authenticate($request);
 $dispatcher->dispatch(new PasskeyAuthenticated(
     userId: $user->getAuthIdentifier(),
     credentialId: base64_encode($credential->credentialId),
-    ipAddress: $serverParams['REMOTE_ADDR'] ?? null,
+    ipAddress: ClientIpResolver::fromRequest($request),
 ));
 ```
 
@@ -142,6 +143,15 @@ class ArticleController
     }
 }
 ```
+
+### Client IP for rate limiting
+
+Run HTTP `TrustedProxyMiddleware` before Auth's `RateLimitMiddleware` to share a
+canonical `client_ip`. Only trusted middleware should publish this attribute. An
+explicit unknown result (`null`) is not resolved again. Without an upstream
+result, Auth uses the direct peer by default; the existing `trustedProxies`
+option (IP addresses or CIDRs) opts in to `X-Forwarded-For` from those proxies.
+Unknown IPs use the existing `rate:0.0.0.0` bucket. Custom keys are unchanged.
 
 ### Policy Gate
 
@@ -192,7 +202,23 @@ $hasher->needsRehash($hash);             // false
 - **Account lockout** — configurable failed attempt limits
 - **Audit trail** — all auth events include correlation IDs
 
+## Shared auth state
+
+The framework defaults to Redis outside `APP_ENV=local` or `testing`. In those two environments the default is process-local memory; set `auth.state.driver = "redis"` to exercise shared state there as well. Setting `memory` in any other environment is rejected. The framework resolves the backend when an auth state service is first used; Redis errors do not fall back to memory.
+
+Use ext-redis and a Redis 6.2+ primary endpoint. Configure `redis.host`, `redis.port`, `redis.password`, `redis.database` and `redis.prefix` through the standard Redis client configuration. Use a stable `auth.state.prefix` (default `auth:`), identical across workers of one deployment and isolated from other deployments. Configure Redis with `noeviction` and durability appropriate for revocation and replay state; loss of acknowledged writes during restart or failover can lose those protections. Do not route reads to replicas. Keep Redis and application clocks synchronized.
+
+The adapters share atomic 2FA challenge consumption, fixed-window counters, token metadata and revocation markers. They do not make the higher-level login failed-attempt sequence or refresh rotation a single atomic operation. User-wide JWT invalidation still depends on the user provider's token version. WebAuthn challenge storage is separate.
+
+## Starter account actions (preview)
+
+Apply `migrations/account-actions.sql` and instantiate `AccountActions` with the same exception-mode PDO connection used by the account repository. `issue()` returns a one-time opaque credential for `VerifyEmail` or `ResetPassword`; only its digest is stored. `consume()` deletes the credential and applies the callback in a single transaction. The callback must use that PDO connection, must not control the transaction, and must not perform external side effects. Schedule `pruneExpired()` for retention.
+
+Bind the subject to the intended account and relevant email or credential version. Verify that version in the callback; for a password reset, update the password hash and revoke existing tokens or sessions as part of the approved flow. Keep issuance endpoints rate limited and their responses non-enumerating. Send tokens only through the intended private delivery channel and keep them out of logs. A GET link should display a confirmation page, not consume the token. This package does not expose routes, deliver email, or configure session revocation on its own.
+
 ## Testing
+
+Run the Redis adapter integration tests against a disposable Redis instance with `ML_AUTH_TEST_REDIS_PORT` set (host defaults to `127.0.0.1`; override with `ML_AUTH_TEST_REDIS_HOST`). Without an explicit port or ext-redis, the Redis tests are skipped.
 
 ```bash
 composer test

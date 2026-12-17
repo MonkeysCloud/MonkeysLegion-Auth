@@ -31,6 +31,8 @@ final class PasswordHasher
     /** @var array<string, int|string> */
     private array $options;
 
+    private readonly string $dummyHash;
+
     public function __construct(
         string|int|null $algorithm = null,
         private readonly PasswordPolicy $policy = new PasswordPolicy(),
@@ -38,6 +40,7 @@ final class PasswordHasher
         int $argonMemory = 65536,
         int $argonTime = 4,
         int $argonThreads = 1,
+        ?string $dummyHash = null,
     ) {
         // Auto-detect best algorithm
         if ($algorithm !== null) {
@@ -50,13 +53,26 @@ final class PasswordHasher
 
         $this->options = match ($this->algorithm) {
             PASSWORD_BCRYPT => ['cost' => $bcryptCost],
-            PASSWORD_ARGON2ID, PASSWORD_ARGON2I => [
+            'argon2id', 'argon2i' => [
                 'memory_cost' => $argonMemory,
                 'time_cost'   => $argonTime,
                 'threads'     => $argonThreads,
             ],
             default => [],
         };
+
+        // Default hashes were precomputed from random, discarded passwords.
+        $defaultDummy = match ($this->algorithm) {
+            'argon2id' => '$argon2id$v=19$m=65536,t=4,p=1$bDZXc1ZpRENsVlFPLjNmZQ$OLGjqHtkL2E7mTLLk3z2zV6bH2MVHNYyb1B706Pr8XQ',
+            'argon2i' => '$argon2i$v=19$m=65536,t=4,p=1$OHVIbjBtaktndzNTdFdzUg$i49SC9w5/LHmuqewMxhreICujJRXQL9kK49Zq2akiG0',
+            default => '$2y$12$NbTnb4ipIDRpEMxNuVCPTeaPGUjOHQqrZZ6WeQON4rEWxzuI2mcJG',
+        };
+        if ($dummyHash !== null && $this->needsRehash($dummyHash)) {
+            throw new \InvalidArgumentException('The dummy password hash must match the configured algorithm and cost.');
+        }
+        $this->dummyHash = $dummyHash ?? ($this->needsRehash($defaultDummy)
+            ? $this->performHash(bin2hex(random_bytes(32)))
+            : $defaultDummy);
     }
 
     /**
@@ -92,6 +108,13 @@ final class PasswordHasher
     public function verify(string $password, string $hash): bool
     {
         return password_verify($password, $hash);
+    }
+
+    /** Verify a login password, doing comparable work when there is no user. */
+    public function verifyLoginPassword(#[\SensitiveParameter] string $password, ?string $userHash): bool
+    {
+        $matches = $this->verify($password, $userHash ?? $this->dummyHash);
+        return $userHash !== null && $matches;
     }
 
     /**

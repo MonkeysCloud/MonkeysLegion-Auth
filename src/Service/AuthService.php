@@ -15,8 +15,11 @@ declare(strict_types=1);
 namespace MonkeysLegion\Auth\Service;
 
 use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
+use MonkeysLegion\Auth\Contract\ChallengeReplayStoreInterface;
 use MonkeysLegion\Auth\Contract\RateLimiterInterface;
+use MonkeysLegion\Auth\Contract\TimeStepTwoFactorProviderInterface;
 use MonkeysLegion\Auth\Contract\TokenStorageInterface;
+use MonkeysLegion\Auth\Contract\TotpReplayStoreInterface;
 use MonkeysLegion\Auth\Contract\TwoFactorAuthenticatable;
 use MonkeysLegion\Auth\Contract\TwoFactorProviderInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
@@ -53,8 +56,10 @@ use Psr\EventDispatcher\EventDispatcherInterface;
 final class AuthService
 {
     private const int MAX_LOGIN_ATTEMPTS = 5;
-    private const int LOCKOUT_SECONDS    = 900;   // 15 minutes
-    private const int CHALLENGE_TOKEN_TTL = 300;  // 5 minutes
+    private const int MAX_IP_LOGIN_ATTEMPTS = 30;
+    private const int MAX_2FA_ATTEMPTS = 5;
+    private const int LOCKOUT_SECONDS = 900;
+    private const int CHALLENGE_TOKEN_TTL = 300;
 
     public function __construct(
         private readonly UserProviderInterface $users,
@@ -64,6 +69,8 @@ final class AuthService
         private readonly ?RateLimiterInterface $rateLimiter = null,
         private readonly ?TwoFactorProviderInterface $twoFactor = null,
         private readonly ?EventDispatcherInterface $events = null,
+        private readonly ?ChallengeReplayStoreInterface $challengeReplayStore = null,
+        private readonly ?TotpReplayStoreInterface $totpReplayStore = null,
     ) {}
 
     // ── Registration ───────────────────────────────────────────
@@ -120,14 +127,20 @@ final class AuthService
         ?string $ipAddress = null,
         ?string $userAgent = null,
     ): AuthResult {
-        $rateLimitKey = "login:{$email}";
-
+        // Pass a trusted client IP (after proxy validation), never a raw forwarding header.
+        $packedIp = $ipAddress !== null ? inet_pton($ipAddress) : false;
+        $ipKey = $packedIp !== false ? bin2hex($packedIp) : null;
+        if ($ipKey !== null) {
+            $this->checkRateLimit('login:ip:' . $ipKey, self::MAX_IP_LOGIN_ATTEMPTS, self::LOCKOUT_SECONDS);
+        }
+        $rateLimitKey = 'login:acct:' . hash('sha256', strtolower(trim($email))) . ':' . ($ipKey ?? 'unknown');
         $this->checkLoginRateLimit($rateLimitKey);
 
         $user = $this->users->findByEmail($email);
-
-        if ($user === null || !$this->hasher->verify($password, $user->getAuthPassword())) {
-            $this->recordFailedLogin($rateLimitKey, $email, $ipAddress, $userAgent);
+        $valid = $this->hasher->verifyLoginPassword($password, $user?->getAuthPassword());
+        if (!$valid || $user === null) {
+            $this->delayFailedLogin($rateLimitKey);
+            $this->dispatch(new LoginFailed($email, 'Invalid credentials', $ipAddress, $userAgent));
             throw new InvalidCredentialsException();
         }
 
@@ -157,6 +170,7 @@ final class AuthService
      *
      * @throws TwoFactorInvalidException
      * @throws TokenInvalidException
+     * @throws RateLimitExceededException
      */
     public function verify2FA(
         string $challengeToken,
@@ -164,31 +178,57 @@ final class AuthService
         ?string $ipAddress = null,
         ?string $userAgent = null,
     ): AuthResult {
-        $claims = $this->jwt->decode($challengeToken);
-
-        if (($claims['type'] ?? '') !== '2fa_challenge') {
-            throw new TokenInvalidException('Invalid challenge token.');
-        }
-
+        $claims = $this->jwt->decodeAs($challengeToken, JwtService::TYPE_2FA_CHALLENGE);
+        $store = $this->replayStore();
         $user = $this->users->findById($claims['sub']);
-        if ($user === null) {
-            throw new TokenInvalidException('User not found.');
+        if (!$user instanceof TwoFactorAuthenticatable || !$user->hasTwoFactorEnabled()
+            || ($claims['ver'] ?? null) !== $user->getTokenVersion()
+        ) {
+            throw new TokenInvalidException('Invalid challenge subject.');
         }
 
-        // Verify TOTP code
-        if ($user instanceof TwoFactorAuthenticatable) {
-            $secret = $user->getTwoFactorSecret();
-            if ($secret !== null && $this->twoFactor?->verify($secret, $code)) {
-                return $this->completeLogin($user, $ipAddress, $userAgent);
-            }
+        $this->requireTwoFactorLimiter();
+        // Scope the budget to the user, not the challenge or IP, and never
+        // reset it when a new password challenge is issued.
+        $this->checkRateLimit(
+            '2fa:subject:' . hash('sha256', (string) $user->getAuthIdentifier()),
+            self::MAX_2FA_ATTEMPTS,
+            self::LOCKOUT_SECONDS,
+        );
 
-            // Try recovery codes
-            if ($this->verifyRecoveryCode($user, $code)) {
-                return $this->completeLogin($user, $ipAddress, $userAgent);
-            }
+        $secret = $user->getTwoFactorSecret();
+        $step = null;
+        $stepStore = null;
+        $validTotp = false;
+        if ($secret !== null && $this->twoFactor instanceof TimeStepTwoFactorProviderInterface) {
+            $stepStore = $this->requireTotpReplayStore();
+            $step = $this->twoFactor->matchingStep($secret, $code);
+            $validTotp = $step !== null;
+        } elseif ($secret !== null && $this->twoFactor !== null) {
+            $validTotp = $this->twoFactor->verify($secret, $code);
+        }
+        $recoveryHash = hash('sha256', strtoupper(trim($code)));
+        $recoveryCodes = $validTotp ? [] : $user->getRecoveryCodes();
+        if (!$validTotp && !array_any($recoveryCodes, static fn(string $hash): bool => hash_equals($hash, $recoveryHash))) {
+            throw new TwoFactorInvalidException();
         }
 
-        throw new TwoFactorInvalidException();
+        if (!$store->consume($claims['jti'], $this->jwt->expiryWithLeeway($claims['exp']))) {
+            throw new TokenInvalidException('Challenge has already been consumed or has expired.');
+        }
+
+        if ($step !== null && $stepStore !== null && !$stepStore->advanceTotpStep($user->getAuthIdentifier(), $step)) {
+            throw new TwoFactorInvalidException();
+        }
+
+        if (!$validTotp) {
+            $user->setRecoveryCodes(array_values(array_filter(
+                $recoveryCodes,
+                static fn(string $hash): bool => !hash_equals($hash, $recoveryHash),
+            )));
+        }
+
+        return $this->completeLogin($user, $ipAddress, $userAgent);
     }
 
     // ── Token Management ───────────────────────────────────────
@@ -204,11 +244,7 @@ final class AuthService
      */
     public function refresh(string $refreshToken, ?string $ipAddress = null): TokenPair
     {
-        $claims = $this->jwt->decodeWithLeeway($refreshToken, 86400);
-
-        if (($claims['type'] ?? '') !== 'refresh') {
-            throw new TokenInvalidException('Not a refresh token.');
-        }
+        $claims = $this->jwt->decodeAs($refreshToken, JwtService::TYPE_REFRESH);
 
         $tokenId = $claims['jti'] ?? null;
 
@@ -238,7 +274,7 @@ final class AuthService
 
         // Rotate: blacklist old, issue new (same family)
         if ($tokenId !== null) {
-            $this->tokenStorage?->blacklist($tokenId, $this->jwt->refreshTtl);
+            $this->tokenStorage?->blacklist($tokenId, $this->revocationTtl($claims['exp']));
         }
 
         $familyId = $claims['family'] ?? null;
@@ -259,7 +295,7 @@ final class AuthService
      */
     public function validateAccessToken(string $token): array
     {
-        $claims = $this->jwt->decode($token);
+        $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
 
         $tokenId = $claims['jti'] ?? null;
         if ($tokenId !== null && $this->tokenStorage?->isBlacklisted($tokenId)) {
@@ -284,7 +320,7 @@ final class AuthService
     {
         try {
             $claims = $this->validateAccessToken($token);
-            return $this->users->findById($claims['sub'] ?? 0);
+            return $this->users->findById($claims['sub']);
         } catch (\Throwable) {
             return null;
         }
@@ -303,23 +339,21 @@ final class AuthService
         ?string $ipAddress = null,
     ): void {
         try {
-            $claims = $this->jwt->decodeWithLeeway($accessToken, 3600);
-            $userId = $claims['sub'] ?? null;
-
-            if ($allDevices && $userId !== null) {
-                $this->users->incrementTokenVersion($userId);
-                $this->tokenStorage?->removeAllForUser($userId);
-            } else {
-                $tokenId = $claims['jti'] ?? null;
-                if ($tokenId !== null) {
-                    $this->tokenStorage?->blacklist($tokenId, $this->jwt->accessTtl);
-                }
-            }
-
-            $this->dispatch(new Logout($userId ?? 0, $allDevices, $ipAddress));
-        } catch (\Throwable) {
-            // Token already invalid — nothing to revoke
+            $claims = $this->jwt->decodeAs($accessToken, JwtService::TYPE_ACCESS, extraLeeway: 3600);
+        } catch (TokenExpiredException | TokenInvalidException) {
+            // Token already invalid — nothing to revoke.
+            return;
         }
+
+        $userId = $claims['sub'];
+        if ($allDevices) {
+            $this->users->incrementTokenVersion($userId);
+            $this->tokenStorage?->removeAllForUser($userId);
+        } else {
+            $this->tokenStorage?->blacklist($claims['jti'], $this->revocationTtl($claims['exp']));
+        }
+
+        $this->dispatch(new Logout($userId, $allDevices, $ipAddress));
     }
 
     // ── Password Management ────────────────────────────────────
@@ -412,10 +446,41 @@ final class AuthService
 
     private function createChallengeToken(AuthenticatableInterface $user): string
     {
-        return $this->jwt->issue([
-            'sub'  => $user->getAuthIdentifier(),
-            'type' => '2fa_challenge',
+        $this->replayStore();
+        $this->requireTwoFactorLimiter();
+        if ($this->twoFactor instanceof TimeStepTwoFactorProviderInterface) {
+            $this->requireTotpReplayStore();
+        }
+        return $this->jwt->issueChallengeToken([
+            'sub' => $user->getAuthIdentifier(),
+            'ver' => $user->getTokenVersion(),
         ], self::CHALLENGE_TOKEN_TTL);
+    }
+
+    private function revocationTtl(int $expiresAt): int
+    {
+        return max(1, $this->jwt->expiryWithLeeway($expiresAt) - time());
+    }
+
+    private function replayStore(): ChallengeReplayStoreInterface
+    {
+        return $this->challengeReplayStore
+            ?? throw new \LogicException('Two-factor authentication requires an atomic challenge replay store.');
+    }
+
+    private function requireTwoFactorLimiter(): void
+    {
+        if ($this->rateLimiter === null) {
+            throw new \LogicException('Two-factor authentication requires an attempt limiter.');
+        }
+    }
+
+    private function requireTotpReplayStore(): TotpReplayStoreInterface
+    {
+        $store = $this->totpReplayStore ?? $this->challengeReplayStore;
+        return $store instanceof TotpReplayStoreInterface
+            ? $store
+            : throw new \LogicException('TOTP requires an atomic time-step replay store.');
     }
 
     private function checkRateLimit(string $key, int $maxAttempts, int $decaySeconds): void
@@ -436,9 +501,7 @@ final class AuthService
             return;
         }
 
-        $remaining = $this->rateLimiter->remaining($key, self::MAX_LOGIN_ATTEMPTS);
-
-        if ($remaining <= 0) {
+        if (!$this->rateLimiter->attempt($key, self::MAX_LOGIN_ATTEMPTS, self::LOCKOUT_SECONDS)) {
             $retryAfter = $this->rateLimiter->availableIn($key);
             throw new AccountLockedException(
                 'Account temporarily locked due to too many failed attempts.',
@@ -447,33 +510,16 @@ final class AuthService
         }
     }
 
-    private function recordFailedLogin(
-        string $key,
-        string $email,
-        ?string $ipAddress,
-        ?string $userAgent,
-    ): void {
-        $this->rateLimiter?->hit($key, self::LOCKOUT_SECONDS);
-        $this->dispatch(new LoginFailed($email, 'Invalid credentials', $ipAddress, $userAgent));
-    }
-
-    private function verifyRecoveryCode(object $user, string $code): bool
+    private function delayFailedLogin(string $key): void
     {
-        if (!$user instanceof TwoFactorAuthenticatable) {
-            return false;
+        if ($this->rateLimiter === null) {
+            return;
         }
 
-        $codes = $user->getRecoveryCodes();
-        foreach ($codes as $hashedCode) {
-            if (hash_equals($hashedCode, hash('sha256', strtoupper(trim($code))))) {
-                // Remove used recovery code
-                $remaining = array_filter($codes, fn(string $c) => $c !== $hashedCode);
-                $user->setRecoveryCodes(array_values($remaining));
-                return true;
-            }
+        $attempts = self::MAX_LOGIN_ATTEMPTS - $this->rateLimiter->remaining($key, self::MAX_LOGIN_ATTEMPTS);
+        if ($attempts > 1) {
+            usleep(min(200_000, ($attempts - 1) * 50_000));
         }
-
-        return false;
     }
 
     private function dispatch(object $event): void

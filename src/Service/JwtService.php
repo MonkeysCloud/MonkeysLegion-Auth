@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 namespace MonkeysLegion\Auth\Service;
 
+use Firebase\JWT\BeforeValidException;
 use Firebase\JWT\ExpiredException;
 use Firebase\JWT\JWT;
 use Firebase\JWT\Key;
@@ -32,7 +33,12 @@ use MonkeysLegion\Auth\Exception\TokenInvalidException;
  */
 final class JwtService
 {
-    private Key $key;
+    public const string TYPE_ACCESS = 'access';
+    public const string TYPE_REFRESH = 'refresh';
+    public const string TYPE_2FA_CHALLENGE = '2fa_challenge';
+
+    private readonly Key $key;
+    private readonly string | \OpenSSLAsymmetricKey $signingKey;
 
     // ── Property Hooks ─────────────────────────────────────────
 
@@ -49,7 +55,7 @@ final class JwtService
     private int $_refreshTtl;
 
     public function __construct(
-        private readonly string $secret,
+        #[\SensitiveParameter] string $secret,
         int $accessTtl = 1800,      // 30 minutes
         int $refreshTtl = 604800,   // 7 days
         private readonly int $leeway = 0,
@@ -58,9 +64,43 @@ final class JwtService
         private readonly ?string $audience = null,
         private readonly string $algorithm = 'HS256',
     ) {
+        if ($leeway < 0 || $issuer === '' || $audience === '') {
+            throw new \InvalidArgumentException('Invalid JWT issuer, audience or leeway configuration.');
+        }
+
+        $minimumBytes = match ($algorithm) {
+            'HS256' => 32,
+            'HS384' => 48,
+            'HS512' => 64,
+            default => null,
+        };
+        if ($minimumBytes !== null) {
+            self::validateHmacSecret($secret, $minimumBytes);
+            $this->signingKey = $secret;
+            $this->key = new Key($secret, $algorithm);
+        } elseif (in_array($algorithm, ['RS256', 'RS384', 'RS512'], true)) {
+            $privateKey = @openssl_pkey_get_private($secret);
+            $details = $privateKey === false ? false : openssl_pkey_get_details($privateKey);
+            if ($details === false || $details['type'] !== OPENSSL_KEYTYPE_RSA || $details['bits'] < 2048) {
+                throw new \InvalidArgumentException('JWT signing requires an RSA private key of at least 2048 bits.');
+            }
+            $this->signingKey = $privateKey;
+            $this->key = new Key($details['key'], $algorithm);
+        } else {
+            throw new \InvalidArgumentException('Unsupported JWT algorithm.');
+        }
+
         $this->_accessTtl  = $accessTtl;
         $this->_refreshTtl = $refreshTtl;
-        $this->key         = new Key($this->secret, $this->algorithm);
+    }
+
+    public static function validateHmacSecret(#[\SensitiveParameter] string $secret, int $minimumBytes = 32): void
+    {
+        if (strlen($secret) < $minimumBytes || trim($secret) === ''
+            || preg_match('/^(?:change[-_ ]?me|replace[-_ ]?me|your[-_ ]secret|example|placeholder|\$\{)/i', ltrim($secret))
+        ) {
+            throw new \InvalidArgumentException('Configure JWT_SECRET with at least ' . $minimumBytes . ' bytes of cryptographically random key material.');
+        }
     }
 
     // ── Token Issuance ─────────────────────────────────────────
@@ -73,7 +113,8 @@ final class JwtService
     public function issueAccessToken(array $claims): string
     {
         $claims['jti'] ??= $this->generateTokenId();
-        return $this->issue($claims, $this->_accessTtl);
+        $claims['type'] = self::TYPE_ACCESS;
+        return $this->sign($claims, $this->_accessTtl);
     }
 
     /**
@@ -86,17 +127,35 @@ final class JwtService
     public function issueRefreshToken(array $claims, ?string $familyId = null): string
     {
         $claims['jti']    ??= $this->generateTokenId();
-        $claims['type']     = 'refresh';
+        $claims['type']     = self::TYPE_REFRESH;
         $claims['family'] ??= $familyId ?? $this->generateTokenId();
-        return $this->issue($claims, $this->_refreshTtl);
+        return $this->sign($claims, $this->_refreshTtl);
+    }
+
+    /** @param array<string, mixed> $claims */
+    public function issueChallengeToken(array $claims, int $ttl): string
+    {
+        $claims['jti'] = $this->generateTokenId();
+        $claims['type'] = self::TYPE_2FA_CHALLENGE;
+        return $this->sign($claims, $ttl);
     }
 
     /**
-     * Issue a token with custom TTL.
+     * Issue a token with custom TTL. Custom tokens are not credentials for the built-in flows.
      *
      * @param array<string, mixed> $claims
      */
     public function issue(array $claims, int $ttl): string
+    {
+        if ($this->isCredentialType($claims['type'] ?? null)) {
+            throw new \InvalidArgumentException('Use a dedicated issuer for built-in credential types.');
+        }
+
+        return $this->sign($claims, $ttl);
+    }
+
+    /** @param array<string, mixed> $claims */
+    private function sign(array $claims, int $ttl): string
     {
         $now = time();
 
@@ -110,11 +169,12 @@ final class JwtService
             $payload['iss'] = $this->issuer;
         }
 
-        if ($this->audience !== null) {
-            $payload['aud'] = $this->audience;
+        $audience = $this->audienceFor($payload['type'] ?? null);
+        if ($audience !== null) {
+            $payload['aud'] = $audience;
         }
 
-        return JWT::encode($payload, $this->secret, $this->algorithm);
+        return JWT::encode($payload, $this->signingKey, $this->algorithm);
     }
 
     // ── Token Verification ─────────────────────────────────────
@@ -145,36 +205,91 @@ final class JwtService
         return $this->decodeInternal($token, max($this->leeway, $extraLeeway));
     }
 
-    // ── Token Introspection ────────────────────────────────────
-
     /**
-     * Internal decode implementation — saves/restores JWT::$leeway around
-     * the call to avoid mutating the global state for concurrent requests.
+     * Verify a credential for a built-in authentication flow.
      *
      * @return array<string, mixed>
-     * @throws TokenExpiredException
-     * @throws TokenInvalidException
      */
+    public function decodeAs(string $token, string $expectedType, int $extraLeeway = 0): array
+    {
+        $claims = $this->decodeWithLeeway($token, $extraLeeway);
+        if (!$this->isCredentialType($expectedType)
+            || ($claims['type'] ?? null) !== $expectedType
+        ) {
+            throw new TokenInvalidException('Unexpected token type.');
+        }
+
+        $subject = $claims['sub'] ?? null;
+        if ((!is_int($subject) && (!is_string($subject) || $subject === ''))
+            || !is_string($claims['jti'] ?? null) || $claims['jti'] === ''
+            || (array_key_exists('ver', $claims) && (!is_int($claims['ver']) || $claims['ver'] < 0))
+            || ($expectedType === self::TYPE_REFRESH && (!is_string($claims['family'] ?? null) || $claims['family'] === ''))
+        ) {
+            throw new TokenInvalidException('Invalid credential claims.');
+        }
+
+        return $claims;
+    }
+
+    /** Latest accepted expiry, including the configured clock skew allowance. */
+    public function expiryWithLeeway(int $expiration): int
+    {
+        return $expiration + $this->leeway;
+    }
+
+    private function isCredentialType(mixed $type): bool
+    {
+        return in_array($type, [self::TYPE_ACCESS, self::TYPE_REFRESH, self::TYPE_2FA_CHALLENGE], true);
+    }
+
+    private function audienceFor(mixed $type): ?string
+    {
+        return $this->isCredentialType($type) ? ($this->audience ?? 'monkeyslegion') . ':' . $type : $this->audience;
+    }
+
+    /** @return array<string, mixed> */
     private function decodeInternal(string $token, int $leeway): array
     {
-        $originalLeeway = JWT::$leeway;
-        JWT::$leeway    = $leeway;
-
         try {
             $payload = JWT::decode($token, $this->key);
-            return $this->objectToArray($payload);
-        } catch (ExpiredException $e) {
-            throw new TokenExpiredException('Token has expired.', [
-                'expired_at' => $e->getPayload()?->exp ?? null,
-            ]);
-        } catch (\Throwable $e) {
-            throw new TokenInvalidException('Invalid token.', [
-                'reason' => $e->getMessage(),
-            ]);
-        } finally {
-            JWT::$leeway = $originalLeeway;
+        } catch (BeforeValidException | ExpiredException $e) {
+            // php-jwt attaches the payload to these exceptions only after
+            // verifying the signature. Recheck all time claims against our clock.
+            $payload = $e->getPayload();
+        } catch (\Throwable) {
+            throw new TokenInvalidException('Invalid token.');
         }
+
+        $now = time();
+        $exp = $payload->exp ?? null;
+        if (!is_int($exp)
+            || (property_exists($payload, 'nbf') && !is_int($payload->nbf))
+            || (property_exists($payload, 'iat') && !is_int($payload->iat))
+        ) {
+            throw new TokenInvalidException('Invalid token timestamps.');
+        }
+        if (($payload->nbf ?? $payload->iat ?? $now) > $now + $leeway) {
+            throw new TokenInvalidException('Token is not yet valid.');
+        }
+        if ($exp <= $now - $leeway) {
+            throw new TokenExpiredException('Token has expired.', ['expired_at' => $exp]);
+        }
+        if ($this->issuer !== null && ($payload->iss ?? null) !== $this->issuer) {
+            throw new TokenInvalidException('Unexpected token issuer.');
+        }
+        $expected = $this->audienceFor($payload->type ?? null);
+        $aud = $payload->aud ?? null;
+        if ($expected !== null && $aud !== $expected
+            && !(is_array($aud) && array_is_list($aud)
+                && array_all($aud, is_string(...)) && in_array($expected, $aud, true))
+        ) {
+            throw new TokenInvalidException('Unexpected token audience.');
+        }
+
+        return $this->objectToArray($payload);
     }
+
+    // ── Token Introspection ────────────────────────────────────
 
     /**
      * Get token expiration without full verification.
@@ -207,7 +322,7 @@ final class JwtService
     public function isExpired(string $token): bool
     {
         $exp = $this->getExpiration($token);
-        return $exp === null || time() > $exp;
+        return $exp === null || time() >= $exp;
     }
 
     /**

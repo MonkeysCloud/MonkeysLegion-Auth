@@ -22,6 +22,7 @@ use MonkeysLegion\Auth\Exception\TokenExpiredException;
 use MonkeysLegion\Auth\Exception\TokenInvalidException;
 use MonkeysLegion\Auth\Exception\TokenRevokedException;
 use MonkeysLegion\Auth\Service\JwtService;
+use MonkeysLegion\Contracts\ResetInterface;
 use Psr\Http\Message\ServerRequestInterface;
 
 /**
@@ -31,7 +32,7 @@ use Psr\Http\Message\ServerRequestInterface;
  *
  * Uses PHP 8.4: property hooks.
  */
-final class JwtGuard implements GuardInterface
+final class JwtGuard implements GuardInterface, ResetInterface
 {
     private ?AuthenticatableInterface $_user = null;
 
@@ -45,6 +46,11 @@ final class JwtGuard implements GuardInterface
         private readonly UserProviderInterface $users,
         private readonly ?TokenStorageInterface $tokenStorage = null,
     ) {}
+
+    public function reset(): void
+    {
+        $this->_user = null;
+    }
 
     public function name(): string
     {
@@ -61,21 +67,15 @@ final class JwtGuard implements GuardInterface
         }
 
         try {
-            $claims = $this->jwt->decode($token);
+            $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
 
             // Check blacklist
-            $tokenId = $claims['jti'] ?? null;
-            if ($tokenId !== null && $this->tokenStorage?->isBlacklisted($tokenId)) {
+            if ($this->tokenStorage?->isBlacklisted($claims['jti'])) {
                 return null;
             }
 
             // Resolve user
-            $userId = $claims['sub'] ?? null;
-            if ($userId === null) {
-                return null;
-            }
-
-            $user = $this->users->findById($userId);
+            $user = $this->users->findById($claims['sub']);
             if ($user === null) {
                 return null;
             }
@@ -101,8 +101,8 @@ final class JwtGuard implements GuardInterface
         }
 
         try {
-            $this->jwt->decode($token);
-            return true;
+            $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
+            return !$this->tokenStorage?->isBlacklisted($claims['jti']);
         } catch (\Throwable) {
             return false;
         }
