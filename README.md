@@ -210,6 +210,12 @@ Use ext-redis and a Redis 6.2+ primary endpoint. Configure `redis.host`, `redis.
 
 The adapters share atomic 2FA challenge consumption, fixed-window counters, token metadata and revocation markers. They do not make the higher-level login failed-attempt sequence or refresh rotation a single atomic operation. User-wide JWT invalidation still depends on the user provider's token version. WebAuthn challenge storage is separate.
 
+## Starter account actions (preview)
+
+Apply `migrations/account-actions.sql` and instantiate `AccountActions` with the same exception-mode PDO connection used by the account repository. `issue()` returns a one-time opaque credential for `VerifyEmail` or `ResetPassword`; only its digest is stored. `consume()` deletes the credential and applies the callback in a single transaction. The callback must use that PDO connection, must not control the transaction, and must not perform external side effects. Schedule `pruneExpired()` for retention.
+
+Bind the subject to the intended account and relevant email or credential version. Verify that version in the callback; for a password reset, update the password hash and revoke existing tokens or sessions as part of the approved flow. Keep issuance endpoints rate limited and their responses non-enumerating. Send tokens only through the intended private delivery channel and keep them out of logs. A GET link should display a confirmation page, not consume the token. This package does not expose routes, deliver email, or configure session revocation on its own.
+
 ## Testing
 
 Run the Redis adapter integration tests against a disposable Redis instance with `ML_AUTH_TEST_REDIS_PORT` set (host defaults to `127.0.0.1`; override with `ML_AUTH_TEST_REDIS_HOST`). Without an explicit port or ext-redis, the Redis tests are skipped.
