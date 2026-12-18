@@ -1,0 +1,3 @@
+includes:
+    # Existing level-9 findings only. New diagnostics still fail CI.
+    - phpstan-baseline.neon
