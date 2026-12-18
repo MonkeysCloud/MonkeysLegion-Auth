@@ -16,6 +16,7 @@ namespace MonkeysLegion\Auth\Guard;
 
 use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
 use MonkeysLegion\Auth\Contract\GuardInterface;
+use MonkeysLegion\Auth\Contract\TokenFamilyStorageInterface;
 use MonkeysLegion\Auth\Contract\TokenStorageInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
 use MonkeysLegion\Auth\Exception\TokenExpiredException;
@@ -82,7 +83,10 @@ final class JwtGuard implements GuardInterface, ResetInterface
 
             // Verify token version
             $tokenVersion = $claims['ver'] ?? 0;
-            if ($tokenVersion < $user->getTokenVersion()) {
+            if ($tokenVersion < $user->getTokenVersion()
+                || (isset($claims['device_family']) && ($tokenVersion !== $user->getTokenVersion()
+                    || !$this->isFamilyActive($claims['sub'], $tokenVersion, $claims['device_family'])))
+            ) {
                 return null;
             }
 
@@ -102,10 +106,24 @@ final class JwtGuard implements GuardInterface, ResetInterface
 
         try {
             $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
-            return !$this->tokenStorage?->isBlacklisted($claims['jti']);
+            if ($this->tokenStorage?->isBlacklisted($claims['jti'])) {
+                return false;
+            }
+            if (!isset($claims['device_family'])) {
+                return true;
+            }
+            $version = $claims['ver'] ?? 0;
+            return $this->users->findById($claims['sub'])?->getTokenVersion() === $version
+                && $this->isFamilyActive($claims['sub'], $version, $claims['device_family']);
         } catch (\Throwable) {
             return false;
         }
+    }
+
+    private function isFamilyActive(int|string $userId, int $version, string $familyId): bool
+    {
+        return $this->tokenStorage instanceof TokenFamilyStorageInterface
+            && $this->tokenStorage->isFamilyActive($userId, $version, $familyId);
     }
 
     public function user(): ?AuthenticatableInterface

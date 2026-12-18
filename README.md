@@ -210,6 +210,12 @@ Use ext-redis and a Redis 6.2+ primary endpoint. Configure `redis.host`, `redis.
 
 The adapters share atomic 2FA challenge consumption, fixed-window counters, token metadata and revocation markers. They do not make the higher-level login failed-attempt sequence or refresh rotation a single atomic operation. User-wide JWT invalidation still depends on the user provider's token version. WebAuthn challenge storage is separate.
 
+## Managed JWT device sessions
+
+Opt in by constructing `AuthService` with `manageTokenFamilies: true` and a shared `RedisTokenStorage`. Use the same storage in `JwtGuard` and every service that accepts managed JWTs. `InMemoryTokenStorage` is for tests, not multi-worker deployments. Existing unmanaged credentials remain valid according to the existing policy and are not shown in the device inventory; require a fresh sign-in if migration policy calls for every client to be inventoried.
+
+Use `listTokenFamilies($user)` and `revokeTokenFamily($user, $id)` only after authenticating the requester and obtaining their current user record. Never accept an owner ID from the request body. A family identifies a login, not a trusted hardware identity. User-Agent is untrusted display metadata. Managed refresh rotation is atomic. Revocation prevents new requests using both token types from that family; it does not cancel requests already in progress. This package provides no HTTP endpoints.
+
 ## Starter account actions (preview)
 
 Apply `migrations/account-actions.sql` and instantiate `AccountActions` with the same exception-mode PDO connection used by the account repository. `issue()` returns a one-time opaque credential for `VerifyEmail` or `ResetPassword`; only its digest is stored. `consume()` deletes the credential and applies the callback in a single transaction. The callback must use that PDO connection, must not control the transaction, and must not perform external side effects. Schedule `pruneExpired()` for retention.

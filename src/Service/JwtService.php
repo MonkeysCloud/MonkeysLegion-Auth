@@ -208,7 +208,7 @@ final class JwtService
     /**
      * Verify a credential for a built-in authentication flow.
      *
-     * @return array<string, mixed>
+     * @return array{sub: int|string, jti: non-empty-string, exp: int, ver?: int, device_family?: non-empty-string, ...<string, mixed>}
      */
     public function decodeAs(string $token, string $expectedType, int $extraLeeway = 0): array
     {
@@ -223,11 +223,15 @@ final class JwtService
         if ((!is_int($subject) && (!is_string($subject) || $subject === ''))
             || !is_string($claims['jti'] ?? null) || $claims['jti'] === ''
             || (array_key_exists('ver', $claims) && (!is_int($claims['ver']) || $claims['ver'] < 0))
-            || ($expectedType === self::TYPE_REFRESH && (!is_string($claims['family'] ?? null) || $claims['family'] === ''))
+            || (array_key_exists('device_family', $claims)
+                && (!is_string($claims['device_family']) || $claims['device_family'] === ''))
+            || ($expectedType === self::TYPE_REFRESH && (!is_string($claims['family'] ?? null) || $claims['family'] === ''
+                || (isset($claims['device_family']) && $claims['device_family'] !== $claims['family'])))
         ) {
             throw new TokenInvalidException('Invalid credential claims.');
         }
 
+        /** @var array{sub: int|string, jti: non-empty-string, exp: int, ver?: int, device_family?: non-empty-string, ...<string, mixed>} $claims */
         return $claims;
     }
 

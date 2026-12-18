@@ -18,12 +18,14 @@ use MonkeysLegion\Auth\Contract\AuthenticatableInterface;
 use MonkeysLegion\Auth\Contract\ChallengeReplayStoreInterface;
 use MonkeysLegion\Auth\Contract\RateLimiterInterface;
 use MonkeysLegion\Auth\Contract\TimeStepTwoFactorProviderInterface;
+use MonkeysLegion\Auth\Contract\TokenFamilyStorageInterface;
 use MonkeysLegion\Auth\Contract\TokenStorageInterface;
 use MonkeysLegion\Auth\Contract\TotpReplayStoreInterface;
 use MonkeysLegion\Auth\Contract\TwoFactorAuthenticatable;
 use MonkeysLegion\Auth\Contract\TwoFactorProviderInterface;
 use MonkeysLegion\Auth\Contract\UserProviderInterface;
 use MonkeysLegion\Auth\DTO\AuthResult;
+use MonkeysLegion\Auth\DTO\TokenFamily;
 use MonkeysLegion\Auth\DTO\TokenPair;
 use MonkeysLegion\Auth\Event\LoginFailed;
 use MonkeysLegion\Auth\Event\LoginSucceeded;
@@ -60,6 +62,7 @@ final class AuthService
     private const int MAX_2FA_ATTEMPTS = 5;
     private const int LOCKOUT_SECONDS = 900;
     private const int CHALLENGE_TOKEN_TTL = 300;
+    private const int MAX_DEVICE_USER_AGENT_BYTES = 512;
 
     public function __construct(
         private readonly UserProviderInterface $users,
@@ -71,7 +74,12 @@ final class AuthService
         private readonly ?EventDispatcherInterface $events = null,
         private readonly ?ChallengeReplayStoreInterface $challengeReplayStore = null,
         private readonly ?TotpReplayStoreInterface $totpReplayStore = null,
-    ) {}
+        private readonly bool $manageTokenFamilies = false,
+    ) {
+        if ($this->manageTokenFamilies) {
+            $this->familyStorage();
+        }
+    }
 
     // ── Registration ───────────────────────────────────────────
 
@@ -246,39 +254,40 @@ final class AuthService
     {
         $claims = $this->jwt->decodeAs($refreshToken, JwtService::TYPE_REFRESH);
 
-        $tokenId = $claims['jti'] ?? null;
-
-        // Check blacklist
-        if ($tokenId !== null && $this->tokenStorage?->isBlacklisted($tokenId)) {
-            // SECURITY: If a blacklisted refresh token is reused, the entire
-            // token family may be compromised. Invalidate all user tokens.
-            $userId = $claims['sub'] ?? null;
-            if ($userId !== null) {
-                $this->users->incrementTokenVersion($userId);
-                $this->tokenStorage->removeAllForUser($userId);
-            }
-            throw new TokenRevokedException('Token reuse detected.');
-        }
-
-        $userId = $claims['sub'] ?? null;
-        $user   = $userId !== null ? $this->users->findById($userId) : null;
-
+        $tokenId = $claims['jti'];
+        $userId = $claims['sub'];
+        $user = $this->users->findById($userId);
         if ($user === null) {
             throw new TokenInvalidException('User not found.');
         }
-
-        // Verify token version
-        if (($claims['ver'] ?? 0) < $user->getTokenVersion()) {
+        $version = $user->getTokenVersion();
+        if (($claims['ver'] ?? 0) < $version) {
             throw new TokenRevokedException('Token version mismatch.');
         }
 
-        // Rotate: blacklist old, issue new (same family)
-        if ($tokenId !== null) {
+        $managedId = $claims['device_family'] ?? null;
+        if ($managedId !== null) {
+            $nextId = $this->jwt->generateTokenId();
+            $now = time();
+            $tokens = $this->buildTokenPair($userId, $version, $managedId, $nextId, $now, managed: true);
+            if (($claims['ver'] ?? 0) !== $version || $this->tokenStorage?->isBlacklisted($tokenId)
+                || !$this->familyStorage()->rotateFamily(
+                    $userId, $version, $managedId, $tokenId, $nextId, $now, $this->familyExpiry($tokens),
+                )
+            ) {
+                throw new TokenRevokedException('Device session is no longer active.');
+            }
+        } else {
+            // Pre-existing and unmanaged credentials keep their original rotation behavior.
+            if ($this->tokenStorage?->isBlacklisted($tokenId)) {
+                $this->users->incrementTokenVersion($userId);
+                $this->tokenStorage->removeAllForUser($userId);
+                throw new TokenRevokedException('Token reuse detected.');
+            }
             $this->tokenStorage?->blacklist($tokenId, $this->revocationTtl($claims['exp']));
+            $familyId = $claims['family'] ?? null;
+            $tokens = $this->buildTokenPair($userId, $version, is_string($familyId) ? $familyId : null, null, time());
         }
-
-        $familyId = $claims['family'] ?? null;
-        $tokens   = $this->issueTokenPair($user, $familyId);
 
         $this->dispatch(new TokenRefreshed($user->getAuthIdentifier(), $ipAddress));
 
@@ -297,17 +306,19 @@ final class AuthService
     {
         $claims = $this->jwt->decodeAs($token, JwtService::TYPE_ACCESS);
 
-        $tokenId = $claims['jti'] ?? null;
-        if ($tokenId !== null && $this->tokenStorage?->isBlacklisted($tokenId)) {
+        if ($this->tokenStorage?->isBlacklisted($claims['jti'])) {
             throw new TokenRevokedException();
         }
 
-        $userId = $claims['sub'] ?? null;
-        if ($userId !== null) {
-            $user = $this->users->findById($userId);
-            if ($user !== null && ($claims['ver'] ?? 0) < $user->getTokenVersion()) {
-                throw new TokenRevokedException('Token version mismatch.');
-            }
+        $user = $this->users->findById($claims['sub']);
+        $version = $claims['ver'] ?? 0;
+        if ($user !== null && $version < $user->getTokenVersion()) {
+            throw new TokenRevokedException('Token version mismatch.');
+        }
+        if (isset($claims['device_family']) && ($user === null || $version !== $user->getTokenVersion()
+            || !$this->familyStorage()->isFamilyActive($claims['sub'], $version, $claims['device_family']))
+        ) {
+            throw new TokenRevokedException('Device session is no longer active.');
         }
 
         return $claims;
@@ -324,6 +335,21 @@ final class AuthService
         } catch (\Throwable) {
             return null;
         }
+    }
+
+    /** @return list<TokenFamily> Active device sessions for the authenticated account. */
+    public function listTokenFamilies(AuthenticatableInterface $user): array
+    {
+        $families = $this->familyStorage()->listFamilies($user->getAuthIdentifier(), $user->getTokenVersion());
+        usort($families, static fn(TokenFamily $a, TokenFamily $b): int =>
+            ($b->lastRefreshedAt <=> $a->lastRefreshedAt) ?: strcmp($a->id, $b->id));
+        return $families;
+    }
+
+    /** Revoke only this authenticated account's family. False for unknown, expired or foreign IDs. */
+    public function revokeTokenFamily(AuthenticatableInterface $user, string $familyId): bool
+    {
+        return $this->familyStorage()->revokeFamily($user->getAuthIdentifier(), $user->getTokenVersion(), $familyId);
     }
 
     // ── Logout ─────────────────────────────────────────────────
@@ -349,6 +375,8 @@ final class AuthService
         if ($allDevices) {
             $this->users->incrementTokenVersion($userId);
             $this->tokenStorage?->removeAllForUser($userId);
+        } elseif (isset($claims['device_family'])) {
+            $this->familyStorage()->revokeFamily($userId, $claims['ver'] ?? 0, $claims['device_family']);
         } else {
             $this->tokenStorage?->blacklist($claims['jti'], $this->revocationTtl($claims['exp']));
         }
@@ -394,19 +422,51 @@ final class AuthService
         AuthenticatableInterface $user,
         ?string $familyId = null,
     ): TokenPair {
-        $now          = time();
-        $userId       = $user->getAuthIdentifier();
-        $tokenVersion = $user->getTokenVersion();
+        if ($this->manageTokenFamilies) {
+            if ($familyId !== null) {
+                throw new \InvalidArgumentException('Managed device families must use a fresh generated ID.');
+            }
+            return $this->startDeviceFamily($user);
+        }
 
-        $accessToken = $this->jwt->issueAccessToken([
-            'sub' => $userId,
-            'ver' => $tokenVersion,
-        ]);
+        return $this->buildTokenPair($user->getAuthIdentifier(), $user->getTokenVersion(), $familyId, null, time());
+    }
 
-        $refreshToken = $this->jwt->issueRefreshToken([
-            'sub' => $userId,
-            'ver' => $tokenVersion,
-        ], $familyId);
+    private function startDeviceFamily(AuthenticatableInterface $user, ?string $userAgent = null): TokenPair
+    {
+        $now = time();
+        $userId = $user->getAuthIdentifier();
+        $version = $user->getTokenVersion();
+        $familyId = $this->jwt->generateTokenId();
+        $refreshId = $this->jwt->generateTokenId();
+        $tokens = $this->buildTokenPair($userId, $version, $familyId, $refreshId, $now, managed: true);
+        $userAgent = $userAgent === null ? null : substr($userAgent, 0, self::MAX_DEVICE_USER_AGENT_BYTES);
+        // User-Agent is optional untrusted display metadata, not a device identity.
+        if ($userAgent !== null && preg_match('//u', $userAgent) !== 1) {
+            $userAgent = null;
+        }
+        $family = new TokenFamily($familyId, $now, $now, $this->familyExpiry($tokens), $userAgent);
+        $this->familyStorage()->createFamily($userId, $version, $family, $refreshId);
+        return $tokens;
+    }
+
+    private function buildTokenPair(
+        int|string $userId,
+        int $version,
+        ?string $familyId,
+        ?string $refreshId,
+        int $now,
+        bool $managed = false,
+    ): TokenPair {
+        $claims = ['sub' => $userId, 'ver' => $version];
+        if ($managed) {
+            $claims['device_family'] = $familyId;
+            // Use the exact same timestamps for signing and the family expiry calculation.
+            $claims['iat'] = $now;
+        }
+        $accessToken = $this->jwt->issueAccessToken($managed ? $claims + ['exp' => $now + $this->jwt->accessTtl] : $claims);
+        $refreshClaims = $managed ? $claims + ['jti' => $refreshId, 'exp' => $now + $this->jwt->refreshTtl] : $claims;
+        $refreshToken = $this->jwt->issueRefreshToken($refreshClaims, $familyId);
 
         return new TokenPair(
             accessToken: $accessToken,
@@ -419,15 +479,27 @@ final class AuthService
 
     // ── Private Helpers ────────────────────────────────────────
 
+    private function familyStorage(): TokenFamilyStorageInterface
+    {
+        return $this->tokenStorage instanceof TokenFamilyStorageInterface
+            ? $this->tokenStorage
+            : throw new \LogicException('Device sessions require a token family store.');
+    }
+
+    private function familyExpiry(TokenPair $tokens): int
+    {
+        return $this->jwt->expiryWithLeeway(max($tokens->accessExpiresAt, $tokens->refreshExpiresAt));
+    }
+
     private function completeLogin(
         AuthenticatableInterface $user,
         ?string $ipAddress,
         ?string $userAgent,
     ): AuthResult {
-        $tokens = $this->issueTokenPair($user);
+        $tokens = $this->manageTokenFamilies ? $this->startDeviceFamily($user, $userAgent) : $this->issueTokenPair($user);
 
-        // Store refresh token metadata
-        if ($this->tokenStorage !== null) {
+        // Preserve the legacy metadata contract for unmanaged credentials.
+        if (!$this->manageTokenFamilies && $this->tokenStorage !== null) {
             $refreshTokenId = $this->jwt->getTokenId($tokens->refreshToken);
             if ($refreshTokenId !== null) {
                 $this->tokenStorage->store($refreshTokenId, [

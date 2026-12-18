@@ -4,11 +4,12 @@ declare(strict_types=1);
 
 namespace MonkeysLegion\Auth\Storage;
 
-use MonkeysLegion\Auth\Contract\TokenStorageInterface;
+use MonkeysLegion\Auth\Contract\TokenFamilyStorageInterface;
+use MonkeysLegion\Auth\DTO\TokenFamily;
 use RuntimeException;
 
 /** Shared token metadata and revocations. All records are TTL-bounded. */
-final readonly class RedisTokenStorage implements TokenStorageInterface
+final readonly class RedisTokenStorage implements TokenFamilyStorageInterface
 {
     public function __construct(private RedisAuthState $state) {}
 
@@ -83,11 +84,145 @@ final readonly class RedisTokenStorage implements TokenStorageInterface
         ]) === 1;
     }
 
+    // One expiry index and one metadata hash per owner. Scripts never enumerate other owners.
+    private const string FAMILY_HELPERS = <<<'LUA'
+        local now = tonumber(redis.call('TIME')[1])
+        local function remove(id)
+            redis.call('ZREM', KEYS[1], id)
+            redis.call('HDEL', KEYS[2], id)
+        end
+        local function prune()
+            for _, id in ipairs(redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', now)) do
+                remove(id)
+            end
+        end
+        local function active(id, version)
+            local score = redis.call('ZSCORE', KEYS[1], id)
+            if not score or tonumber(score) <= now then return nil end
+            local entry = cjson.decode(redis.call('HGET', KEYS[2], id))
+            if entry.version ~= version then return nil end
+            return entry
+        end
+        local function save(id, entry)
+            redis.call('HSET', KEYS[2], id, cjson.encode(entry))
+            redis.call('ZADD', KEYS[1], entry.family.expires_at, id)
+            local latest = redis.call('ZREVRANGE', KEYS[1], 0, 0, 'WITHSCORES')[2]
+            redis.call('EXPIREAT', KEYS[1], latest)
+            redis.call('EXPIREAT', KEYS[2], latest)
+        end
+        LUA;
+
+    public function createFamily(int|string $userId, int $version, TokenFamily $family, string $refreshId): void
+    {
+        $stored = $this->state->integer(self::FAMILY_HELPERS . "\n" . <<<'LUA'
+            local entry = cjson.decode(ARGV[2])
+            prune()
+            if entry.family.expires_at <= now or redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3])
+                or redis.call('ZSCORE', KEYS[1], ARGV[1]) then return 0 end
+            save(ARGV[1], entry)
+            return 1
+            LUA, $this->familyKeys($userId), [$family->id, json_encode([
+                'version' => (string) $version,
+                'family' => $family->toArray(),
+                'refresh' => hash('sha256', $refreshId),
+            ], JSON_THROW_ON_ERROR), TokenFamilyStorageInterface::MAX_FAMILIES_PER_USER]);
+        if ($stored !== 1) {
+            throw new RuntimeException('Cannot register token family.');
+        }
+    }
+
+    public function rotateFamily(
+        int|string $userId,
+        int $version,
+        string $familyId,
+        string $previousRefreshId,
+        string $nextRefreshId,
+        int $refreshedAt,
+        int $expiresAt,
+    ): bool {
+        return $this->state->integer(self::FAMILY_HELPERS . "\n" . <<<'LUA'
+            local entry = active(ARGV[1], ARGV[2])
+            if not entry then return 0 end
+            if entry.refresh ~= ARGV[3] then
+                remove(ARGV[1])
+                return 0
+            end
+            entry.refresh = ARGV[4]
+            entry.family.last_refreshed_at = math.max(entry.family.last_refreshed_at, tonumber(ARGV[5]))
+            entry.family.expires_at = math.max(entry.family.expires_at, tonumber(ARGV[6]))
+            save(ARGV[1], entry)
+            return 1
+            LUA, $this->familyKeys($userId), [
+                $familyId, $version, hash('sha256', $previousRefreshId), hash('sha256', $nextRefreshId),
+                $refreshedAt, $expiresAt,
+            ]) === 1;
+    }
+
+    public function isFamilyActive(int|string $userId, int $version, string $familyId): bool
+    {
+        return $this->state->integer(self::FAMILY_HELPERS . "\n" . <<<'LUA'
+            if active(ARGV[1], ARGV[2]) then return 1 end
+            return 0
+            LUA, $this->familyKeys($userId), [$familyId, $version]) === 1;
+    }
+
+    public function listFamilies(int|string $userId, int $version): array
+    {
+        $rows = $this->state->evaluate(self::FAMILY_HELPERS . "\n" . <<<'LUA'
+            prune()
+            local result = {}
+            for _, value in ipairs(redis.call('HVALS', KEYS[2])) do
+                local entry = cjson.decode(value)
+                if entry.version == ARGV[1] then
+                    table.insert(result, cjson.encode(entry.family))
+                end
+            end
+            return result
+            LUA, $this->familyKeys($userId), [$version]);
+        if (!is_array($rows) || !array_is_list($rows)) {
+            throw new RuntimeException('Unexpected Redis auth state reply.');
+        }
+
+        $families = [];
+        foreach ($rows as $row) {
+            $data = is_string($row) ? json_decode($row, true, flags: JSON_THROW_ON_ERROR) : null;
+            if (!is_array($data) || !is_string($data['id'] ?? null) || !is_int($data['created_at'] ?? null)
+                || !is_int($data['last_refreshed_at'] ?? null) || !is_int($data['expires_at'] ?? null)
+                || !array_key_exists('user_agent', $data) || ($data['user_agent'] !== null && !is_string($data['user_agent']))
+            ) {
+                throw new RuntimeException('Invalid Redis auth token family metadata.');
+            }
+            $families[] = new TokenFamily(
+                $data['id'], $data['created_at'], $data['last_refreshed_at'], $data['expires_at'], $data['user_agent'],
+            );
+        }
+        return $families;
+    }
+
+    public function revokeFamily(int|string $userId, int $version, string $familyId): bool
+    {
+        return $this->state->integer(self::FAMILY_HELPERS . "\n" . <<<'LUA'
+            if not active(ARGV[1], ARGV[2]) then return 0 end
+            remove(ARGV[1])
+            return 1
+            LUA, $this->familyKeys($userId), [$familyId, $version]) === 1;
+    }
+
+    /** @return list<string> */
+    private function familyKeys(int|string $userId): array
+    {
+        return [
+            $this->state->key('family-expiry', (string) $userId),
+            $this->state->key('family-data', (string) $userId),
+        ];
+    }
+
     public function removeAllForUser(int|string $userId): void
     {
-        // Invalidates metadata in O(1), without scanning Redis or dropping revocations.
-        // Old records expire naturally and cannot reappear when a new generation is created.
-        $this->state->integer("return redis.call('DEL', KEYS[1])", [$this->userKey($userId)]);
+        // Old token metadata expires naturally and cannot reappear in a new generation.
+        $this->state->integer("return redis.call('UNLINK', unpack(KEYS))", [
+            $this->userKey($userId), ...$this->familyKeys($userId),
+        ]);
     }
 
     private function read(string $key): ?string
