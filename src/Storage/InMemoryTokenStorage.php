@@ -15,8 +15,9 @@ declare(strict_types=1);
 namespace MonkeysLegion\Auth\Storage;
 
 use MonkeysLegion\Auth\Contract\ChallengeReplayStoreInterface;
-use MonkeysLegion\Auth\Contract\TokenStorageInterface;
+use MonkeysLegion\Auth\Contract\TokenFamilyStorageInterface;
 use MonkeysLegion\Auth\Contract\TotpReplayStoreInterface;
+use MonkeysLegion\Auth\DTO\TokenFamily;
 
 /**
  * In-memory token storage — for testing only.
@@ -27,7 +28,7 @@ use MonkeysLegion\Auth\Contract\TotpReplayStoreInterface;
  *
  * @internal Use only in unit/integration tests.
  */
-final class InMemoryTokenStorage implements TokenStorageInterface, ChallengeReplayStoreInterface, TotpReplayStoreInterface
+final class InMemoryTokenStorage implements TokenFamilyStorageInterface, ChallengeReplayStoreInterface, TotpReplayStoreInterface
 {
     /** @var array<string, array{data: array<string, mixed>, expires_at: int}> */
     private array $tokens = [];
@@ -104,8 +105,87 @@ final class InMemoryTokenStorage implements TokenStorageInterface, ChallengeRepl
         return true;
     }
 
+    /** @var array<int|string, array<string, array{version: int, family: TokenFamily, refresh: string}>> */
+    private array $families = [];
+
+    public function createFamily(int|string $userId, int $version, TokenFamily $family, string $refreshId): void
+    {
+        $this->pruneFamilies($userId);
+        if ($family->expiresAt <= time() || count($this->families[$userId] ?? []) >= TokenFamilyStorageInterface::MAX_FAMILIES_PER_USER
+            || isset($this->families[$userId][$family->id])) {
+            throw new \RuntimeException('Cannot register token family.');
+        }
+
+        $this->families[$userId][$family->id] = [
+            'version' => $version,
+            'family' => $family,
+            'refresh' => hash('sha256', $refreshId),
+        ];
+    }
+
+    public function rotateFamily(
+        int|string $userId,
+        int $version,
+        string $familyId,
+        string $previousRefreshId,
+        string $nextRefreshId,
+        int $refreshedAt,
+        int $expiresAt,
+    ): bool {
+        if (!$this->isFamilyActive($userId, $version, $familyId)) {
+            return false;
+        }
+        $entry = $this->families[$userId][$familyId];
+        if ($entry['refresh'] !== hash('sha256', $previousRefreshId)) {
+            unset($this->families[$userId][$familyId]);
+            return false;
+        }
+
+        $entry['refresh'] = hash('sha256', $nextRefreshId);
+        $entry['family'] = $entry['family']->refreshed($refreshedAt, $expiresAt);
+        $this->families[$userId][$familyId] = $entry;
+        return true;
+    }
+
+    public function isFamilyActive(int|string $userId, int $version, string $familyId): bool
+    {
+        $entry = $this->families[$userId][$familyId] ?? null;
+        return $entry !== null && $entry['version'] === $version && $entry['family']->expiresAt > time();
+    }
+
+    public function listFamilies(int|string $userId, int $version): array
+    {
+        $this->pruneFamilies($userId);
+        $result = [];
+        foreach ($this->families[$userId] ?? [] as $entry) {
+            if ($entry['version'] === $version) {
+                $result[] = $entry['family'];
+            }
+        }
+        return $result;
+    }
+
+    public function revokeFamily(int|string $userId, int $version, string $familyId): bool
+    {
+        if (!$this->isFamilyActive($userId, $version, $familyId)) {
+            return false;
+        }
+        unset($this->families[$userId][$familyId]);
+        return true;
+    }
+
+    private function pruneFamilies(int|string $userId): void
+    {
+        $now = time();
+        $this->families[$userId] = array_filter(
+            $this->families[$userId] ?? [],
+            static fn(array $entry): bool => $entry['family']->expiresAt > $now,
+        );
+    }
+
     public function removeAllForUser(int|string $userId): void
     {
+        unset($this->families[$userId]);
         $this->tokens = array_filter(
             $this->tokens,
             fn(array $entry) => ($entry['data']['user_id'] ?? null) !== $userId,
