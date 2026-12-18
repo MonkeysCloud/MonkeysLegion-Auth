@@ -226,7 +226,11 @@ final class RedisAuthStateTest extends TestCase
 
     public function testUnavailableRedisCannotConsumeAChallenge(): void
     {
-        $store = new RedisChallengeReplayStore(new RedisAuthState(new Redis(), $this->prefix));
+        // A fresh Redis object may connect lazily to localhost on some ext-redis versions.
+        // Use an explicitly disconnected client with a private, non-existent socket path.
+        $missingSocket = sys_get_temp_dir() . '/ml-auth-' . bin2hex(random_bytes(8)) . '.sock';
+        $redis = new Redis(['host' => $missingSocket, 'port' => 0, 'connectTimeout' => 0.1]);
+        $store = new RedisChallengeReplayStore(new RedisAuthState($redis, $this->prefix));
 
         $this->expectException(RuntimeException::class);
         $store->consume('challenge', time() + 30);
