@@ -46,6 +46,12 @@ final class CompositeGuard implements GuardInterface
 
     public function authenticate(ServerRequestInterface $request): ?AuthenticatableInterface
     {
+        // Guards are reused across requests in long-running workers. Clear the
+        // previous attempt's state first so a failed authentication cannot keep
+        // reporting an old identity, guard name, or matched guard.
+        $this->_user         = null;
+        $this->_matchedGuard = null;
+
         foreach ($this->guards as $guard) {
             $user = $guard->authenticate($request);
             if ($user !== null) {

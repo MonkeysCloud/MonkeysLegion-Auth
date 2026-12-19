@@ -743,6 +743,33 @@ final class AuthV2Test extends TestCase
         $this->assertNull($composite->matchedGuard());
     }
 
+    public function test_composite_guard_clears_previous_identity_on_failed_attempt(): void
+    {
+        $jwt   = new JwtService($this->jwtSecret);
+        $users = new InMemoryUserProvider();
+        $user  = new FakeUser(1, 'a@b.com', 'hash');
+        $users->addUser($user);
+        $key = ApiKey::generate();
+        $users->addApiKey(1, $key);
+
+        $apiGuard  = new ApiKeyGuard($users);
+        $composite = new CompositeGuard([new JwtGuard($jwt, $users), $apiGuard]);
+
+        $this->assertNotNull($composite->authenticate(FakeRequest::withApiKey($key)));
+        $this->assertTrue($composite->check());
+        $this->assertSame(1, $composite->id());
+        $this->assertSame('api-key', $composite->name());
+        $this->assertSame($apiGuard, $composite->matchedGuard());
+
+        $this->assertNull($composite->authenticate(new FakeRequest()));
+        $this->assertFalse($composite->check());
+        $this->assertTrue($composite->guest());
+        $this->assertNull($composite->user());
+        $this->assertNull($composite->id());
+        $this->assertNull($composite->matchedGuard());
+        $this->assertSame('composite', $composite->name());
+    }
+
     // ── Guard: AuthManager ──────────────────────────────────
 
     public function test_auth_manager_registers_guards(): void
@@ -1600,6 +1627,34 @@ final class AuthV2Test extends TestCase
         $request = (new FakeRequest())->withAttribute('webauthn.user_handle', 9999);
 
         $this->assertNull($guard->authenticate($request));
+    }
+
+    public function test_webauthn_guard_clears_previous_identity_on_failed_attempt(): void
+    {
+        $users = new InMemoryUserProvider();
+        $user  = new FakeUser(1, 'john@example.com', password_hash('password', PASSWORD_BCRYPT));
+        $users->addUser($user);
+        $guard = new \MonkeysLegion\Auth\Guard\WebAuthnGuard($users);
+
+        $this->assertNotNull($guard->authenticate(
+            (new FakeRequest())->withAttribute('webauthn.user_handle', 1),
+        ));
+        $this->assertTrue($guard->check());
+
+        $this->assertNull($guard->authenticate(new FakeRequest()));
+        $this->assertFalse($guard->check());
+        $this->assertTrue($guard->guest());
+        $this->assertNull($guard->user());
+        $this->assertNull($guard->id());
+
+        $this->assertNotNull($guard->authenticate(
+            (new FakeRequest())->withAttribute('webauthn.user_handle', 1),
+        ));
+        $this->assertNull($guard->authenticate(
+            (new FakeRequest())->withAttribute('webauthn.user_handle', 9999),
+        ));
+        $this->assertFalse($guard->check());
+        $this->assertNull($guard->user());
     }
 
     public function test_webauthn_guard_validate(): void
