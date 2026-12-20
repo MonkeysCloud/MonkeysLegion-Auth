@@ -68,19 +68,18 @@ final class WebAuthnGuard implements GuardInterface
      */
     public function authenticate(ServerRequestInterface $request): ?AuthenticatableInterface
     {
+        // Guards are reused across requests in long-running workers. Clear the
+        // previous identity first so a failed attempt can never leave a stale
+        // authenticated user observable through user()/id()/check().
+        $this->_user = null;
+
         $userHandle = $request->getAttribute(self::ATTRIBUTE_USER_HANDLE);
 
         if ($userHandle === null || $userHandle === '') {
             return null;
         }
 
-        $user = $this->users->findById($userHandle);
-
-        if ($user !== null) {
-            $this->_user = $user;
-        }
-
-        return $user;
+        return $this->_user = $this->users->findById($userHandle);
     }
 
     /**
