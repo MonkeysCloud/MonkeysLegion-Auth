@@ -16,6 +16,8 @@ jobs:
           --health-interval 5s
           --health-retries 10
     env:
+      # Testing requires Auth ^2.2; PR merge checkouts cannot infer that root version.
+      COMPOSER_ROOT_VERSION: '2.3.x-dev'
       ML_AUTH_TEST_REDIS_PORT: '6379'
     steps:
       - uses: actions/checkout@v4
