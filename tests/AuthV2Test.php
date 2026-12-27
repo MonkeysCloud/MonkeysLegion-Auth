@@ -445,6 +445,56 @@ final class AuthV2Test extends TestCase
         $this->assertNotEmpty($errors);
     }
 
+    public function test_password_rules_default_and_each_optional_requirement(): void
+    {
+        $bounds = 'minlength: 8; maxlength: 128;';
+        $this->assertSame($bounds, new PasswordPolicy()->passwordRules());
+        $this->assertSame($bounds, new PasswordPolicy(rejectCommon: false, commonPasswords: ['example;'])->passwordRules());
+
+        $allowed = $bounds . ' allowed: ascii-printable;';
+        $this->assertSame($allowed . ' required: upper;', new PasswordPolicy(requireUppercase: true)->passwordRules());
+        $this->assertSame($allowed . ' required: lower;', new PasswordPolicy(requireLowercase: true)->passwordRules());
+        $this->assertSame($allowed . ' required: digit;', new PasswordPolicy(requireNumbers: true)->passwordRules());
+        $this->assertSame($allowed . ' required: special;', new PasswordPolicy(requireSymbols: true)->passwordRules());
+    }
+
+    public function test_password_rules_combine_requirements_and_custom_bounds(): void
+    {
+        $policy = new PasswordPolicy(
+            minLength: 12,
+            maxLength: 64,
+            requireUppercase: true,
+            requireLowercase: true,
+            requireNumbers: true,
+            requireSymbols: true,
+        );
+
+        $this->assertSame(
+            'minlength: 12; maxlength: 64; allowed: ascii-printable; required: upper; required: lower; required: digit; required: special;',
+            $policy->passwordRules(),
+        );
+    }
+
+    public function test_password_rules_omit_unusable_length_hints(): void
+    {
+        $this->assertSame('maxlength: 64;', new PasswordPolicy(minLength: 0, maxLength: 64)->passwordRules());
+        $this->assertSame('', new PasswordPolicy(minLength: -2, maxLength: -1)->passwordRules());
+        $this->assertSame('', new PasswordPolicy(minLength: 12, maxLength: 8)->passwordRules());
+    }
+
+    public function test_password_rules_do_not_change_server_symbol_or_length_validation(): void
+    {
+        $policy = new PasswordPolicy(minLength: 3, maxLength: 3, requireSymbols: true);
+
+        $this->assertSame([], $policy->validate('Ab!'));
+        $this->assertSame([], $policy->validate('Ab '));
+        $this->assertSame([], $policy->validate("Ab\t"));
+        $this->assertSame([], $policy->validate('Ab😀'));
+        $this->assertSame(['Password must be at least 3 characters.'], $policy->validate('A😀'));
+        $this->assertSame(['Password must not exceed 3 characters.'], $policy->validate('Abc😀'));
+        $this->assertSame(['Password must contain at least one special character.'], $policy->validate('Ab1'));
+    }
+
     // ── Password Hasher ─────────────────────────────────────
 
     public function test_hasher_hash_and_verify(): void

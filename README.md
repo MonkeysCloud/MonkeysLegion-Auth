@@ -192,6 +192,19 @@ $hasher->verify('MyStr0ng!Pass', $hash); // true
 $hasher->needsRehash($hash);             // false
 ```
 
+#### Password generation hints
+
+Use `PasswordPolicy::passwordRules()` on a **new password** input (signup, reset, or change) to help [supporting browsers and password managers](https://developer.apple.com/password-rules/) generate a suitable password. Use the same policy instance that enforces the password on the server, and escape the value as you would any HTML attribute:
+
+```php
+<input type="password" name="password" autocomplete="new-password"
+       passwordrules="<?= htmlspecialchars($hasher->getPolicy()->passwordRules(), ENT_QUOTES, 'UTF-8') ?>">
+```
+
+The helper emits `minlength` and `maxlength` in the rule string for usable bounds, and a separate `required` rule for each enabled class (`upper`, `lower`, `digit`, `special`). A nonpositive minimum is omitted; a nonpositive maximum or reversed range suppresses both length hints without changing server validation. When requiring a class, the hint also allows all printable ASCII for generation rather than limiting the generator to the required classes.
+
+These are generation **hints**, not validation. Browser support and counting can differ from PHP's `mb_strlen()` (for example, an emoji may take two UTF-16 code units but count as one character on the server). Browser `special` means printable ASCII other than letters and digits, including space. The server also accepts non-ASCII characters and nonprintable whitespace as symbols; the narrower browser hint does not restrict what users may submit. Common-password rejection cannot be represented in `passwordrules`. Always enforce the full policy on the server.
+
 ## Security Features
 
 - **Token family tracking** — detects refresh token reuse attacks
