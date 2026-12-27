@@ -34,6 +34,41 @@ final readonly class PasswordPolicy
     ) {}
 
     /**
+     * Return HTML passwordrules hints for password generators, not validation rules.
+     *
+     * The browser's special class is a printable ASCII subset of what validate() accepts.
+     * Common-password checks are server-only.
+     */
+    public function passwordRules(): string
+    {
+        $rules = [];
+
+        if ($this->maxLength > 0 && $this->minLength <= $this->maxLength) {
+            if ($this->minLength > 0) {
+                $rules[] = "minlength: {$this->minLength};";
+            }
+            $rules[] = "maxlength: {$this->maxLength};";
+        }
+
+        $required = array_filter([
+            'upper' => $this->requireUppercase,
+            'lower' => $this->requireLowercase,
+            'digit' => $this->requireNumbers,
+            'special' => $this->requireSymbols,
+        ]);
+
+        if ($required !== []) {
+            // Without an explicit allowed set, generators can infer it from the required classes.
+            $rules[] = 'allowed: ascii-printable;';
+            foreach (array_keys($required) as $class) {
+                $rules[] = "required: {$class};";
+            }
+        }
+
+        return implode(' ', $rules);
+    }
+
+    /**
      * Validate a password against the policy.
      *
      * @return list<string> Validation errors (empty = valid).
